@@ -7,6 +7,17 @@
 set -u
 
 VERSION="0.4.0"
+CLI_LANGUAGE="${HOMEBREW_BREW_CURL_ARIA2_LANG:-en}"
+
+message() {
+  local english="$1" chinese="$2"
+  shift 2
+  if [ "$CLI_LANGUAGE" = zh ]; then
+    printf "$chinese" "$@"
+  else
+    printf "$english" "$@"
+  fi
+}
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 PREFIX="${HOMEBREW_PREFIX:-$(/opt/homebrew/bin/brew --prefix 2>/dev/null || echo /opt/homebrew)}"
@@ -35,7 +46,9 @@ env_file() {
 }
 
 die() {
-  printf 'brew-curl-aria2: %s\n' "$1" >&2
+  printf 'brew-curl-aria2: ' >&2
+  message "$@" >&2
+  printf '\n' >&2
   exit 1
 }
 
@@ -63,27 +76,27 @@ compat() {
     fi
     "$ruby_bin" "$helper" "$1" "$PREFIX" "$SHIM" "${@:2}"
   else
-    die "找不到 Ruby 运行时；请先运行 brew config 完成 Homebrew 初始化"
+    die 'Ruby runtime not found. Run brew config to finish setting up Homebrew.' '找不到 Ruby 运行时；请先运行 brew config 完成 Homebrew 初始化'
   fi
 }
 
 cmd_enable() {
-  [ -n "$SHIM" ] || die "找不到 curl-aria2 shim，请先 brew install brew-curl-aria2"
-  command -v aria2c >/dev/null 2>&1 || die "缺少 aria2c，请先 brew install aria2"
+  [ -n "$SHIM" ] || die 'curl-aria2 shim not found. Run brew install brew-curl-aria2.' '找不到 curl-aria2 shim，请先 brew install brew-curl-aria2'
+  command -v aria2c >/dev/null 2>&1 || die 'aria2c not found. Run brew install aria2.' '缺少 aria2c，请先 brew install aria2'
 
   local f dir tmp existing
   f="$(env_file)"
   dir="$(dirname "$f")"
-  mkdir -p "$dir" || die "无法创建 $dir"
+  mkdir -p "$dir" || die 'Could not create %s.' '无法创建 %s' "$dir"
   [ -e "$f" ] || : >"$f"
-  [ -w "$f" ] || die "$f 不可写"
+  [ -w "$f" ] || die '%s is not writable.' '%s 不可写' "$f"
 
   existing="$(grep '^HOMEBREW_CURL_PATH=' "$f" 2>/dev/null || true)"
   if [ -n "$existing" ] && [ "$existing" != "HOMEBREW_CURL_PATH=$SHIM" ]; then
-    die "$f 已设置其他 HOMEBREW_CURL_PATH；请先自行处理该配置"
+    die '%s already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling.' '%s 已设置其他 HOMEBREW_CURL_PATH；请先自行处理该配置' "$f"
   fi
   if [ "$existing" = "HOMEBREW_CURL_PATH=$SHIM" ]; then
-    printf '已启用 aria2c 下载后端（配置未变）。\n'
+    message 'The aria2c download backend is already enabled.\n' '已启用 aria2c 下载后端（配置未变）。\n'
     compat enable
     return $?
   fi
@@ -94,23 +107,23 @@ cmd_enable() {
   cat "$tmp" >"$f"
   rm -f "$tmp"
 
-  printf '已启用 aria2c 下载后端。\n'
-  printf '  配置文件: %s\n' "$f"
-  printf '  curl 替换: %s\n' "$SHIM"
-  printf '  并发连接: %s (可用 BREW_CURL_ARIA2_CONNECTIONS 调整)\n' "${BREW_CURL_ARIA2_CONNECTIONS:-8}"
+  message 'Enabled the aria2c download backend.\n' '已启用 aria2c 下载后端。\n'
+  message '  Config file: %s\n' '  配置文件: %s\n' "$f"
+  message '  curl shim: %s\n' '  curl 替换: %s\n' "$SHIM"
+  message '  Connections per server: %s (set BREW_CURL_ARIA2_CONNECTIONS to change)\n' '  并发连接: %s (可用 BREW_CURL_ARIA2_CONNECTIONS 调整)\n' "${BREW_CURL_ARIA2_CONNECTIONS:-8}"
   compat enable || return $?
-  printf '\n验证: %s test\n' "$SELF"
+  message '\nVerify with: %s test\n' '\n验证: %s test\n' "$SELF"
 }
 
 cmd_disable() {
   compat disable || return $?
   local f tmp expected
   f="$(env_file)"
-  [ -f "$f" ] || { printf '未启用（%s 不存在）。\n' "$f"; return 0; }
+  [ -f "$f" ] || { message 'The backend is disabled (%s does not exist).\n' '未启用（%s 不存在）。\n' "$f"; return 0; }
 
   expected="HOMEBREW_CURL_PATH=${SHIM:-$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2}"
   if ! grep -Fxq "$expected" "$f"; then
-    printf '未启用（%s 没有本插件的配置）。\n' "$f"
+    message 'The backend is disabled (%s has no plugin configuration).\n' '未启用（%s 没有本插件的配置）。\n' "$f"
     return 0
   fi
 
@@ -119,7 +132,7 @@ cmd_disable() {
   cat "$tmp" >"$f"
   rm -f "$tmp"
 
-  printf '已禁用 aria2c 下载后端。\n  配置文件: %s\n' "$f"
+  message 'Disabled the aria2c download backend.\n  Config file: %s\n' '已禁用 aria2c 下载后端。\n  配置文件: %s\n' "$f"
 }
 
 cmd_status() {
@@ -128,23 +141,23 @@ cmd_status() {
   backend="$(current_backend)"
 
   printf 'brew-curl-aria2 %s\n' "$VERSION"
-  printf '  shim            : %s\n' "${SHIM:-<未找到>}"
-  printf '  aria2c          : %s\n' "$(command -v aria2c 2>/dev/null || echo '<未安装>')"
+  printf '  shim            : %s\n' "${SHIM:-$(message "<not found>" "<未找到>")}"
+  printf '  aria2c          : %s\n' "$(command -v aria2c 2>/dev/null || message "<not installed>" "<未安装>")"
   if command -v aria2c >/dev/null 2>&1; then
-    printf '  aria2c 版本     : %s\n' "$(aria2c --version 2>/dev/null | head -1)"
+    message '  aria2c version  : %s\n' '  aria2c 版本     : %s\n' "$(aria2c --version 2>/dev/null | head -1)"
   fi
-  printf '  真实 curl       : %s\n' "$([ -x "$PREFIX/opt/curl/bin/curl" ] && echo "$PREFIX/opt/curl/bin/curl" || echo /usr/bin/curl)"
-  printf '  配置文件        : %s\n' "$f"
-  printf '  当前 HOMEBREW_CURL_PATH: %s\n' "${backend:-<未设置>}"
+  message '  Real curl       : %s\n' '  真实 curl       : %s\n' "$([ -x "$PREFIX/opt/curl/bin/curl" ] && echo "$PREFIX/opt/curl/bin/curl" || echo /usr/bin/curl)"
+  message '  Config file     : %s\n' '  配置文件        : %s\n' "$f"
+  message '  Current HOMEBREW_CURL_PATH: %s\n' '  当前 HOMEBREW_CURL_PATH: %s\n' "${backend:-$(message "<unset>" "<未设置>")}"
 
   if [ -n "${HOMEBREW_FORCE_BREWED_CURL:-}" ]; then
-    printf '  警告            : 你设置了 HOMEBREW_FORCE_BREWED_CURL，它会优先生效，aria2c 不会被使用。\n'
+    message '  Warning: HOMEBREW_FORCE_BREWED_CURL takes precedence and bypasses aria2c.\n' '  警告            : 你设置了 HOMEBREW_FORCE_BREWED_CURL，它会优先生效，aria2c 不会被使用。\n'
   fi
   if [ -n "$backend" ] && [ -n "$SHIM" ] && [ "$backend" != "$SHIM" ]; then
-    printf '  警告            : HOMEBREW_CURL_PATH 指向别处，这个 shim 当前不会被使用。\n'
+    message '  Warning: HOMEBREW_CURL_PATH points elsewhere, bypassing this shim.\n' '  警告            : HOMEBREW_CURL_PATH 指向别处，这个 shim 当前不会被使用。\n'
   fi
   if [ -n "$backend" ] && [ -z "$(command -v aria2c 2>/dev/null || true)" ]; then
-    printf '  警告            : 已启用但 aria2c 不存在，下载会自动回退到 curl。\n'
+    message '  Warning: aria2c is missing. Downloads will fall back to curl.\n' '  警告            : 已启用但 aria2c 不存在，下载会自动回退到 curl。\n'
   fi
   if [ -z "$SHIM" ]; then
     return 1
@@ -154,83 +167,84 @@ cmd_status() {
 
 cmd_test() {
   local url="${1:-https://mirrors.ustc.edu.cn/homebrew-bottles/api/formula/jq.json}"
-  [ -n "$SHIM" ] || die "找不到 curl-aria2 shim"
+  [ -n "$SHIM" ] || die 'curl-aria2 shim not found.' '找不到 curl-aria2 shim'
 
   local dir out log
   dir="$(mktemp -d)"
   out="$dir/out.json"
   log="$dir/shim.log"
 
-  printf '1) 下载类请求（应交给 aria2c）\n'
+  message '1) File downloads should use aria2c\n' '1) 下载类请求（应交给 aria2c）\n'
   BREW_CURL_ARIA2_DEBUG=1 "$SHIM" --fail --location --silent --show-error \
     --header 'Accept-Language: en' \
     --user-agent "brew-curl-aria2/$VERSION selftest" \
     --progress-bar --retry 3 --remote-time \
     --output "$out" "$url" 2>"$log"
   if grep -q 'backend=aria2c' "$log"; then
-    printf '   PASS aria2c 接管，下载 %s 字节\n' "$(wc -c <"$out" | tr -d ' ')"
+    message '   PASS aria2c downloaded %s bytes\n' '   PASS aria2c 接管，下载 %s 字节\n' "$(wc -c <"$out" | tr -d ' ')"
   else
-    printf '   FAIL 未被 aria2c 接管：\n'
+    message '   FAIL The download did not use aria2c.\n' '   FAIL 未被 aria2c 接管：\n'
     sed 's/^/        /' "$log"
     rm -rf "$dir"
     return 1
   fi
 
-  printf '2) 非下载请求（应透传给 curl）\n'
+  message '2) Non-download requests should use curl\n' '2) 非下载请求（应透传给 curl）\n'
   : >"$log"
   BREW_CURL_ARIA2_DEBUG=1 "$SHIM" --head --silent --show-error "$url" >/dev/null 2>"$log" || true
   if grep -q 'backend=curl' "$log"; then
-    printf '   PASS 已透传给 curl\n'
+    message '   PASS The request went to curl\n' '   PASS 已透传给 curl\n'
   else
-    printf '   FAIL 透传逻辑异常：\n'
+    message '   FAIL The request did not go to curl.\n' '   FAIL 透传逻辑异常：\n'
     sed 's/^/        /' "$log"
     rm -rf "$dir"
     return 1
   fi
 
-  printf '3) aria2c 失败时的回退\n'
+  message '3) Fallback after an aria2c failure\n' '3) aria2c 失败时的回退\n'
   : >"$log"
   BREW_CURL_ARIA2_DEBUG=1 "$SHIM" --fail --silent --show-error \
     --output "$dir/missing.bin" "$url/definitely-not-here" 2>"$log" || true
   if grep -q 'falling back to curl' "$log"; then
-    printf '   PASS 已回退到 curl\n'
+    message '   PASS The request fell back to curl\n' '   PASS 已回退到 curl\n'
   else
-    printf '   NOTE 未触发回退（镜像返回了别的结果，不算失败）\n'
+    message '   SKIP The mirror response did not trigger a fallback\n' '   NOTE 未触发回退（镜像返回了别的结果，不算失败）\n'
   fi
 
   rm -rf "$dir"
   compat test "$url" || return $?
-  printf '\n全部通过。\n'
+  message '\nSelf-test passed.\n' '\n全部通过。\n'
 }
 
 cmd_repair_cache() {
   local cache downloads root old name target moved=0
-  cache="$("$PREFIX/bin/brew" --cache)" || die "无法确定 Homebrew 缓存目录"
+  cache="$("$PREFIX/bin/brew" --cache)" || die 'Could not determine the Homebrew cache directory.' '无法确定 Homebrew 缓存目录'
   downloads="$cache/downloads"
-  [ -d "$downloads" ] || { printf '没有需要迁移的旧下载状态。\n'; return 0; }
+  [ -d "$downloads" ] || { message 'No legacy download state to migrate.\n' '没有需要迁移的旧下载状态。\n'; return 0; }
   root="$downloads/.brew-curl-aria2"
-  [ ! -L "$root" ] || die "下载状态目录不能是符号链接"
+  [ ! -L "$root" ] || die 'The download state directory must not be a symlink.' '下载状态目录不能是符号链接'
   for old in "$downloads"/*.incomplete.aria2-work; do
     [ -d "$old" ] && [ ! -L "$old" ] || continue
     [ -f "$old/url" ] && [ ! -L "$old/url" ] && [ -f "$old/data" ] && [ ! -L "$old/data" ] || continue
     name="$(basename "$old")"
     [[ "$name" =~ ^[0-9a-f]{64}--.+[.]incomplete[.]aria2-work$ ]] || continue
-    (umask 077; mkdir -p -- "$root") || die "无法创建下载状态目录"
+    (umask 077; mkdir -p -- "$root") || die 'Could not create the download state directory.' '无法创建下载状态目录'
     target="$root/${name%.aria2-work}"
     if [ -e "$target" ] || [ -L "$target" ]; then
       # Keep both generations; never overwrite the newer private state.
-      target="$(mktemp -d "$root/legacy.XXXXXX")/pieces" || die "无法保留旧下载状态"
+      target="$(mktemp -d "$root/legacy.XXXXXX")/pieces" || die 'Could not preserve legacy download state.' '无法保留旧下载状态'
     fi
-    mv -- "$old" "$target" || die "无法迁移旧下载状态"
+    mv -- "$old" "$target" || die 'Could not migrate legacy download state.' '无法迁移旧下载状态'
     moved=$((moved + 1))
   done
-  printf '已迁移 %s 个旧下载状态目录，分段数据已保留。\n' "$moved"
+  message 'Migrated %s legacy download state directories and preserved their data.\n' '已迁移 %s 个旧下载状态目录，分段数据已保留。\n' "$moved"
 }
 
 cmd_version() { printf '%s\n' "$VERSION"; }
 
 usage() {
-  cat <<EOF
+  if [ "$CLI_LANGUAGE" = zh ]; then
+    cat <<EOF
 brew-curl-aria2 $VERSION - 让 Homebrew 用 aria2c 多线程下载
 
 用法:
@@ -247,7 +261,29 @@ brew-curl-aria2 $VERSION - 让 Homebrew 用 aria2c 多线程下载
   BREW_CURL_ARIA2_SPLITS        分段数，默认等于连接数
   BREW_CURL_ARIA2_CHUNK         分段大小，默认 1M
   BREW_CURL_ARIA2_DEBUG=1       调试日志
+  HOMEBREW_BREW_CURL_ARIA2_LANG CLI 语言，en（默认）或 zh
 EOF
+  else
+    cat <<EOF
+brew-curl-aria2 $VERSION - Download Homebrew files with aria2c
+
+Usage
+  brew-curl-aria2 enable           Configure the downloader, compatibility patch and shell wrapper
+  brew-curl-aria2 disable          Remove the downloader configuration, patch and shell wrapper
+  brew-curl-aria2 status           Show current status and warnings
+  brew-curl-aria2 test [URL]       Run an end-to-end self-test using an optional URL
+  brew-curl-aria2 repair-homebrew  Check and restore the Homebrew compatibility patch
+  brew-curl-aria2 repair-cache     Migrate legacy download state out of the cache lookup path
+  brew-curl-aria2 version
+
+Environment variables
+  BREW_CURL_ARIA2_CONNECTIONS     Connections per server (default 8)
+  BREW_CURL_ARIA2_SPLITS          Number of splits (defaults to the connection count)
+  BREW_CURL_ARIA2_CHUNK           Piece size (default 1M)
+  BREW_CURL_ARIA2_DEBUG=1         Enable debug logging
+  HOMEBREW_BREW_CURL_ARIA2_LANG   CLI language, en (default) or zh
+EOF
+  fi
 }
 
 case "${1:-}" in
