@@ -13,6 +13,8 @@ class HomebrewCompat
     171d6d5c5da4bfe1c3db446fb3d135f2e366de59970386a1359277fe97a5cf2b
     9e308a1c54b920553e7878225d80b69215653c8283f5baef6dff6333a1c45ed3
   ].freeze
+  UPDATE_FUNCTIONS = %w[setup-auto-update auto-update check-array-membership].freeze
+  UPDATE_COMMANDS = %w[brew exec find local shift return export unset printf].freeze
   BEGIN_RC = "# BEGIN brew-curl-aria2 wrapper v1\n".freeze
   END_RC = "# END brew-curl-aria2 wrapper v1\n".freeze
   ANCHOR = '  HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"' + "\n"
@@ -205,9 +207,64 @@ class HomebrewCompat
     end
   end
 
+  def update_ast(source)
+    bundled_shfmt = File.join(@prefix, "opt/shfmt/bin/shfmt")
+    shfmt = File.executable?(bundled_shfmt) ? bundled_shfmt : "shfmt"
+    output, _, status = Open3.capture3(shfmt, "-ln=bash", "-tojson", stdin_data: source)
+    raise "cannot parse the auto-update script" unless status.success?
+
+    ast = JSON.parse(output)
+    raise "unsupported shfmt syntax tree" unless ast.is_a?(Hash) && ast["Type"] == "File" && ast["Stmts"].is_a?(Array)
+
+    ast["Stmts"].each_with_object({}) do |stmt, functions|
+      stmt = normalize_update_ast(stmt)
+      cmd = stmt["Cmd"]
+      unless stmt.keys == ["Cmd"] && cmd.is_a?(Hash) && cmd["Type"] == "FuncDecl"
+        raise "auto-update script contains a top-level statement"
+      end
+
+      name = cmd.dig("Name", "Value")
+      raise "invalid or duplicate auto-update function" unless name.is_a?(String) && !functions.key?(name)
+      raise "auto-update function shadows #{name}" if UPDATE_COMMANDS.include?(name)
+
+      functions[name] = cmd
+    end
+  end
+
+  def normalize_update_ast(node)
+    case node
+    when Hash
+      node.each_with_object({}) do |(key, value), result|
+        next if key == "Comments"
+        next if value.is_a?(Hash) && value.keys.sort == %w[Col Line Offset] && value.values.all? { |v| v.is_a?(Integer) }
+
+        result[key] = normalize_update_ast(value)
+      end
+    when Array
+      node.map { |element| normalize_update_ast(element) }
+    else
+      node
+    end
+  end
+
+  def verify_update_script(path)
+    source = File.read(path)
+    return if AUTO_UPDATE_DIGESTS.include?(Digest::SHA256.hexdigest(source))
+
+    reviewed = update_ast(File.read(File.join(@lib, "reviewed-auto-update.sh")))
+    candidate = update_ast(source)
+    UPDATE_FUNCTIONS.each do |name|
+      unless reviewed.key?(name) && reviewed[name] == candidate[name]
+        raise "auto-update function changed: #{name}"
+      end
+    end
+  rescue Errno::ENOENT, JSON::ParserError => e
+    raise "cannot validate the auto-update script (#{e.class})"
+  end
+
   def decision(env, args)
     path = File.join(repository, "Library/Homebrew/utils/auto-update.sh")
-    return nil unless File.file?(path) && AUTO_UPDATE_DIGESTS.include?(Digest::SHA256.file(path).hexdigest)
+    verify_update_script(path)
     env = env.merge("HOMEBREW_COMMAND" => args.first, "HOMEBREW_ARG_COUNT" => args.size.to_s)
     output, status = Open3.capture2(env, "/bin/bash", File.join(@lib, "auto-update-adapter.sh"), *args)
     raise "auto-update adapter failed" unless status.success?
@@ -237,10 +294,6 @@ class HomebrewCompat
         fields = decision(env, args)
       rescue StandardError => e
         warn "brew-curl-aria2: cannot coordinate this Homebrew version (#{e.message}); keeping native command behaviour."
-        return update({}, args)
-      end
-      unless fields
-        warn "brew-curl-aria2: unsupported Homebrew auto-update adapter; keeping native update behaviour. Run repair-homebrew after updates."
         return update({}, args)
       end
       if fields[1] == "1"

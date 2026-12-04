@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_FILES = (
     "LICENSE",
+    "LICENSE.Homebrew",
     "README.md",
     "README.zh-CN.md",
     "bin/brew-curl-aria2",
@@ -21,6 +22,7 @@ PACKAGE_FILES = (
     "libexec/curl-selection.sh",
     "libexec/brew-wrapper.sh",
     "libexec/auto-update-adapter.sh",
+    "libexec/reviewed-auto-update.sh",
 )
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 

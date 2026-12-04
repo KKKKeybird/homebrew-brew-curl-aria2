@@ -25,6 +25,8 @@ jobs:
           fetch-depth: 0
       - name: Test shim
         run: bash test/shim.bash
+      - name: Install the shell parser
+        run: sudo apt-get update && sudo apt-get install -y shfmt
       - name: Test compatibility lifecycle
         run: ruby test/compatibility.rb
       - name: Prepare release
