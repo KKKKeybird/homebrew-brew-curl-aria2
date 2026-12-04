@@ -262,6 +262,16 @@ class CompatibilityTest < Minitest::Test
     assert_equal brewed,select.call({}).first
   end
 
+  def test_next_line_setup_curl_brace_is_patchable_and_reversible
+    upstream = File.read(@curl).sub("setup_curl() {\n", "setup_curl()\n{\n")
+    File.write(@curl, upstream)
+
+    enable
+    assert_includes File.read(@curl), "BEGIN brew-curl-aria2 selection"
+    assert_equal 0, ctl("disable")[2]
+    assert_equal upstream, File.read(@curl)
+  end
+
   def test_manual_repair_and_modified_patch_protection
     assert_equal 1,ctl("repair-homebrew")[2]
     enable

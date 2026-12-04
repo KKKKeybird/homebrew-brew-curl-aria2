@@ -9,7 +9,10 @@ require "shellwords"
 require "rbconfig"
 
 class HomebrewCompat
-  AUTO_UPDATE_DIGESTS = %w[171d6d5c5da4bfe1c3db446fb3d135f2e366de59970386a1359277fe97a5cf2b].freeze
+  AUTO_UPDATE_DIGESTS = %w[
+    171d6d5c5da4bfe1c3db446fb3d135f2e366de59970386a1359277fe97a5cf2b
+    9e308a1c54b920553e7878225d80b69215653c8283f5baef6dff6333a1c45ed3
+  ].freeze
   BEGIN_RC = "# BEGIN brew-curl-aria2 wrapper v1\n".freeze
   END_RC = "# END brew-curl-aria2 wrapper v1\n".freeze
   ANCHOR = '  HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"' + "\n"
@@ -78,11 +81,12 @@ class HomebrewCompat
       modified = original.sub(block, "")
     else
       return :absent if remove
-      function = original[/^setup_curl\(\) \{\n.*?^\}\n/m]
+      header = /^setup_curl\(\)(?: |\n)\{\n/
+      function = original[/#{header}.*?^\}\n/m]
       raise "unsupported setup_curl; leaving Homebrew unchanged" unless
-        function && function.include?(ANCHOR) && original.scan(/^setup_curl\(\) \{/).size == 1 && original.scan(ANCHOR).size == 1 &&
-        original.include?('  select_tool curl "${HOMEBREW_MINIMUM_CURL_VERSION}"') &&
-        original.include?('HOMEBREW_CURL_VERSION_PATH="${HOMEBREW_CURL}"')
+        function && function.include?(ANCHOR) && original.scan(header).size == 1 && original.scan(ANCHOR).size == 1 &&
+        function.include?('  select_tool curl "${HOMEBREW_MINIMUM_CURL_VERSION}"') &&
+        function.include?('HOMEBREW_CURL_VERSION_PATH="${HOMEBREW_CURL}"')
       modified = original.sub(ANCHOR, block + ANCHOR)
     end
     atomic_write(path, modified) do |temporary|
