@@ -20,7 +20,9 @@ files = (
     "libexec/curl-selection.sh",
     "libexec/brew-wrapper.sh",
     "libexec/auto-update-adapter.sh",
+    "libexec/reviewed-auto-update.sh",
     "LICENSE",
+    "LICENSE.Homebrew",
     "README.md",
     "README.zh-CN.md",
 )

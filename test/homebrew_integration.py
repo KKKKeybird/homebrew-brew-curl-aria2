@@ -74,12 +74,16 @@ def git(path, *args):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
-    with tempfile.TemporaryDirectory(prefix="aria2-real-homebrew-", dir=ROOT.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix="aria2-real-homebrew-", dir=os.environ.get("BREW_CURL_ARIA2_TEST_TMPDIR", ROOT.parent)) as temporary:
         tmp = Path(temporary)
         upstream, prefix, core_upstream = tmp / "upstream", tmp / "prefix", tmp / "core-upstream"
         run("git", "clone", "--shared", str(BASE), str(upstream))
-        run("git", "clone", "--shared", str(BASE), str(prefix))
-        git(prefix, "remote", "set-url", "origin", str(upstream))
+        updater = upstream / "Library/Homebrew/utils/auto-update.sh"
+        with updater.open("a") as script:
+            script.write("\n# Isolated checkout with a different auto-update digest.\n")
+        git(upstream, "add", str(updater))
+        git(upstream, "commit", "-m", "Change auto-update digest without changing behavior")
+        run("git", "clone", "--shared", str(upstream), str(prefix))
         # Copy installed runtime gems; never let test bootstrap write through a
         # symlink into the user's bundle. Portable Ruby itself is only executed.
         shutil.copytree(BASE / "Library/Homebrew/vendor/bundle", prefix / "Library/Homebrew/vendor/bundle", dirs_exist_ok=True)
@@ -161,7 +165,9 @@ end
         update_env = env.copy()
         update_env.pop("HOMEBREW_NO_AUTO_UPDATE")
         update_env["HOMEBREW_AUTO_UPDATE_SECS"] = "0"
-        print(shell("upgrade", "aria2-compat-fixture", environment=update_env), flush=True)
+        upgrade_output = shell("upgrade", "aria2-compat-fixture", environment=update_env)
+        assert "cannot coordinate this Homebrew version" not in upgrade_output, upgrade_output
+        print(upgrade_output, flush=True)
         after = git(prefix, "rev-parse", "HEAD").strip()
         assert before != after
         assert run(str(prefix / "bin/aria2-compat-fixture"), env=env).strip() == "1.1"
@@ -170,7 +176,8 @@ end
         assert text.count("BEGIN brew-curl-aria2 selection") == 1
         assert git(prefix, "stash", "list") == stash_before
         log = (tmp / "backend.log").read_text()
-        assert log.count("backend=aria2c") >= 2, log
+        assert "backend=aria2c" in log
+        assert any("backend=aria2c" in line and "/fixture-1.1.tar.gz" in line for line in log.splitlines()), log
         assert any(method == "GET" and path == "/fixture-1.1.tar.gz" for method, path, _ in REQUESTS)
         test_url = f"http://127.0.0.1:{server.server_port}/fixture-1.1.tar.gz"
         print(run(ctl, "test", test_url, env=env), flush=True)

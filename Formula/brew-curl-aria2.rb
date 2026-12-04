@@ -7,6 +7,7 @@ class BrewCurlAria2 < Formula
   head "https://github.com/KKKKeybird/homebrew-brew-curl-aria2.git", branch: "main"
 
   depends_on "aria2"
+  depends_on "shfmt"
 
   def install
     bin.install "bin/brew-curl-aria2"

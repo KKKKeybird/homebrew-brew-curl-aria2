@@ -16,9 +16,17 @@ class CompatibilityTest < Minitest::Test
     @home = File.join(@tmp, "home")
     @config = File.join(@tmp, "config/homebrew")
     FileUtils.mkdir_p([@utils, @home, @config, File.join(@prefix, "bin"), File.join(@prefix, ".git")])
-    %w[curl tool auto-update].each do |name|
+    %w[curl tool].each do |name|
       FileUtils.cp(File.join(__dir__, "fixtures/homebrew-#{name}.sh"), File.join(@utils, "#{name}.sh"))
     end
+    @update_script = File.join(@utils, "auto-update.sh")
+    @reviewed_update_script = File.read(File.join(ROOT, "libexec/reviewed-auto-update.sh"))
+    File.write(@update_script, @reviewed_update_script)
+    parser, _, status = Open3.capture3("/bin/bash", "-c", "command -v shfmt")
+    raise "shfmt is required for compatibility tests" unless status.success?
+    @parser = File.join(@prefix, "opt/shfmt/bin/shfmt")
+    FileUtils.mkdir_p(File.dirname(@parser))
+    File.symlink(parser.strip, @parser)
     @curl = File.join(@utils, "curl.sh")
     @env = ENV.to_h.reject { |key, _| key.start_with?("HOMEBREW_", "BREW_CURL_ARIA2_") }
     @env.merge!("HOME" => @home, "XDG_CONFIG_HOME" => File.dirname(@config),
@@ -167,12 +175,58 @@ class CompatibilityTest < Minitest::Test
     refute events.last["patch"]
   end
 
-  def test_unsupported_adapter_uses_native_command_then_repairs
+  def test_reformatted_update_script_ignores_unrelated_functions
     enable
-    File.open(File.join(@utils,"auto-update.sh"), "a") { |f| f.puts "# changed" }
+    inline = @reviewed_update_script.gsub(/^(.*\(\))\n\{\n/, "\\1 {\n")
+    refute_equal @reviewed_update_script, inline
+    File.write(@update_script, "# new comment\n" + inline + "\nunrelated() { echo ignored; }\n")
+
+    _, err, rc = wrap("install", "someone/tap/example")
+    assert_equal 0, rc, err
+    assert_empty err
+    update, install = events.select { |event| event["event"] == "start" }
+    assert_equal [["update", "--auto-update"], ["install", "someone/tap/example"]], [update["args"], install["args"]]
+    refute update["patch"]
+    assert install["patch"]
+    assert_equal "1", update["tap"]
+    assert_equal "1", install["checked"]
+  end
+
+  def test_changed_update_script_uses_native_command_then_repairs
+    enable
+    cases = [
+      [@reviewed_update_script.sub('="86400"', '="900"'), "function changed: auto-update"],
+      [@reviewed_update_script.sub('brew update --auto-update', 'brew update --force'), "function changed: auto-update"],
+      [@reviewed_update_script.sub('bump-formula-pr', 'changed-command'), "function changed: setup-auto-update"],
+      [@reviewed_update_script.sub('local item=$1', 'local item=$2'), "function changed: check-array-membership"],
+      [@reviewed_update_script + "\ntouch \"$TEST_PREFIX/probe-ran\"\n", "top-level statement"],
+      [@reviewed_update_script + "\nsetup-auto-update() { :; }\n", "duplicate auto-update function"],
+      [@reviewed_update_script + "\nfind() { :; }\n", "shadows find"],
+      [@reviewed_update_script + "\nunrelated() { :; } &\n", "top-level statement"],
+      [@reviewed_update_script + "\nif", "cannot parse the auto-update script"],
+    ]
+    cases.each do |script, message|
+      File.write(@update_script, script)
+      _, err, rc = wrap("install", "wget")
+      assert_equal 0, rc, err
+      assert_includes err, message
+      refute events.last["patch"]
+      assert_includes File.read(@curl), "BEGIN brew-curl-aria2"
+      refute File.exist?(File.join(@prefix, "probe-ran"))
+    end
+  end
+
+  def test_unusable_parser_preserves_exact_match_and_native_fallback
+    enable
+    File.unlink(@parser)
+    File.write(@parser, "#!/bin/bash\nexit 127\n")
+    File.chmod(0755, @parser)
+    assert_equal 0, wrap("install", "wget")[2]
+    assert events.last["patch"]
+    File.write(@update_script, @reviewed_update_script + "\n# new comment\n")
     _, err, rc = wrap("install", "wget")
-    assert_equal 0, rc
-    assert_includes err, "unsupported Homebrew auto-update adapter"
+    assert_equal 0, rc, err
+    assert_includes err, "cannot parse the auto-update script"
     refute events.last["patch"]
     assert_includes File.read(@curl), "BEGIN brew-curl-aria2"
   end
