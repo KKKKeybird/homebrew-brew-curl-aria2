@@ -40,6 +40,8 @@ If upgrading from 0.2.1 or 0.2.2 after an interrupted download, run `brew-curl-a
 
 ## Configuration
 
+The CLI uses English by default. Set `HOMEBREW_BREW_CURL_ARIA2_LANG=zh` for Chinese CLI messages, for example `HOMEBREW_BREW_CURL_ARIA2_LANG=zh brew-curl-aria2 status`. Output from Homebrew, curl, aria2, and the compatibility helper keeps its original language.
+
 Homebrew's parallel queue draws its meter from the `.incomplete` download file. The wrapper integrates a bridge directly at `HOMEBREW_CURL_PATH`: it reads aria2's saved piece map and appends only the actual completed prefix to that file. Sparse pieces remain private, and the full file is published only after aria2 succeeds. Normal `brew upgrade`, `install`, and `fetch` therefore keep concurrent package downloads and show Homebrew's native byte counts and progress bars. No shell function, startup-file edit, daemon, or Homebrew source patch is required.
 
 Native progress represents the completed contiguous prefix and can lag behind pieces downloaded elsewhere in the file. The bridge disables aria2's disk cache and prefers pieces in order while retaining multiple connections; mirroring adds disk writes and temporary disk use. It uses Homebrew's already selected Ruby runtime, validates aria2's v1 HTTP control-file format, and skips progress mirroring if the runtime or supported state is unavailable. Downloading and final verification continue normally. Homebrew's native meter does not display aria2's connection count, speed, or ETA; the detailed aria2 readout is still available for serial downloads. You can disable mirroring with `HOMEBREW_BREW_CURL_ARIA2_NATIVE_PROGRESS=0`.

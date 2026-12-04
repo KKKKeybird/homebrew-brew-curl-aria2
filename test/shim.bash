@@ -190,9 +190,19 @@ reset
 "$shim" --cacert "$fixture/certs/ca.pem" --capath "$fixture/certs" --output "$fixture/out" --location https://example.test/file
 assert_curl 'hashed CA directory must preserve curl trust semantics'
 
+unset HOMEBREW_BREW_CURL_ARIA2_LANG
+"$ctl" --help >"$fixture/ctl.out"
+grep -q '^Usage$' "$fixture/ctl.out" || fail 'help should default to English'
+HOMEBREW_BREW_CURL_ARIA2_LANG=zh "$ctl" --help >"$fixture/ctl.out"
+grep -q '^用法:$' "$fixture/ctl.out" || fail 'Chinese help was not selected'
+
 env_file="$XDG_CONFIG_HOME/homebrew/brew.env"
 printf 'HOMEBREW_CURL_PATH=/another/curl\nOTHER_SETTING=1\n' >"$env_file"
-"$ctl" enable >"$fixture/ctl.out" 2>&1 && fail 'enable replaced another curl setting'
+"$ctl" enable >"$fixture/ctl.out" 2>"$fixture/ctl.err" && fail 'enable replaced another curl setting'
+grep -Fq 'already sets HOMEBREW_CURL_PATH to another downloader' "$fixture/ctl.err" || fail 'conflicting config error should be English'
+HOMEBREW_BREW_CURL_ARIA2_LANG=zh "$ctl" enable >"$fixture/ctl.out" 2>"$fixture/ctl.err" && fail 'enable replaced another curl setting in Chinese mode'
+grep -Fq '已设置其他 HOMEBREW_CURL_PATH' "$fixture/ctl.err" || fail 'conflicting config error should be Chinese when requested'
+[ ! -s "$fixture/ctl.out" ] || fail 'enable errors should stay on stderr'
 grep -q '^HOMEBREW_CURL_PATH=/another/curl$' "$env_file" || fail 'enable changed existing curl setting'
 "$ctl" disable >"$fixture/ctl.out"
 grep -q '^HOMEBREW_CURL_PATH=/another/curl$' "$env_file" || fail 'disable removed another curl setting'

@@ -40,6 +40,8 @@ aria2c 在独立的 `<输出目录>/.brew-curl-aria2/<输出文件名>` 目录�
 
 ## 配置
 
+CLI 默认使用英文。可运行 `HOMEBREW_BREW_CURL_ARIA2_LANG=zh brew-curl-aria2 status` 切换为中文，也可在 shell 启动文件里导出该变量。Homebrew、curl、aria2 和兼容性辅助程序保留各自的输出语言。
+
 
 
 以下变量可写入 Homebrew 用户环境文件：
