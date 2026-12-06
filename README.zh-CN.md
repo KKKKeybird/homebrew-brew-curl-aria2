@@ -52,6 +52,17 @@ HOMEBREW_BREW_CURL_ARIA2_SPLITS=8
 HOMEBREW_BREW_CURL_ARIA2_CHUNK=1M
 ```
 
+aria2c 以 `--no-conf` 运行，`$XDG_CONFIG_HOME/aria2/aria2.conf` 和 `~/.aria2/aria2.conf` 不再影响 Homebrew 下载：请求头、User-Agent、代理和证书校验只由 curl 的参数决定。如果代理只写在上述文件里，升级后下载会连接失败。请把代理写入 Homebrew 的用户环境文件（`$XDG_CONFIG_HOME/homebrew/brew.env`，未设置 `XDG_CONFIG_HOME` 时为 `~/.homebrew/brew.env`），使用小写变量名：
+
+```sh
+http_proxy=http://proxy.example:8080
+https_proxy=http://proxy.example:8080
+all_proxy=http://proxy.example:8080
+no_proxy=localhost,127.0.0.1,.internal
+```
+
+Homebrew 会忽略大写写法；只在交互式 shell 中导出的变量也不会被 GUI 启动或绝对路径调用的 `brew` 看到。curl 与 aria2c 都读取这些小写变量，因此一次配置覆盖所有下载；两者都不会读取 macOS 系统网络代理设置。
+
 排障时可设 `HOMEBREW_BREW_CURL_ARIA2_DEBUG=1`，把分流决策写入 stderr；或设置 `HOMEBREW_BREW_CURL_ARIA2_LOG=/path/to/log`，追加到日志文件。`HOMEBREW_BREW_CURL_ARIA2_PROGRESS=1` 会强制启用 aria2c 进度输出，设为 `0` 可关闭。回车刷新的状态会转为以换行结尾的记录，确保 Homebrew 在下载过程中实时显示；进度条请求会刷新同一行。默认显示下载大小、百分比、连接数、速度和剩余时间，即使 Homebrew 通过管道读取输出也会显示；`--silent` 和 `--no-progress-meter` 会隐藏进度。直接调用包装脚本时，也接受不带 `HOMEBREW_` 前缀的变量名。
 
 如果已有其他 `HOMEBREW_CURL_PATH`，`enable` 不会覆盖；`disable` 只删除本项目写入的值。如果设置了 `HOMEBREW_FORCE_BREWED_CURL`，Homebrew 会优先使用 brewed curl。
