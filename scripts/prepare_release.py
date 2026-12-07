@@ -20,6 +20,7 @@ PACKAGE_FILES = (
     "libexec/contiguous-progress.rb",
     "libexec/homebrew-compat.rb",
     "libexec/curl-selection.sh",
+    "libexec/curl-loader.sh",
     "libexec/brew-wrapper.sh",
     "libexec/auto-update-adapter.sh",
     "libexec/reviewed-auto-update.sh",

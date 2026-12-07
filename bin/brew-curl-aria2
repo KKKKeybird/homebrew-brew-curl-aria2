@@ -117,21 +117,8 @@ cmd_enable() {
 
 cmd_disable() {
   compat disable || return $?
-  local f tmp expected
+  local f
   f="$(env_file)"
-  [ -f "$f" ] || { message 'The backend is disabled (%s does not exist).\n' '未启用（%s 不存在）。\n' "$f"; return 0; }
-
-  expected="HOMEBREW_CURL_PATH=${SHIM:-$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2}"
-  if ! grep -Fxq "$expected" "$f"; then
-    message 'The backend is disabled (%s has no plugin configuration).\n' '未启用（%s 没有本插件的配置）。\n' "$f"
-    return 0
-  fi
-
-  tmp="$(mktemp)"
-  grep -Fvx "$expected" "$f" >"$tmp" 2>/dev/null || true
-  cat "$tmp" >"$f"
-  rm -f "$tmp"
-
   message 'Disabled the aria2c download backend.\n  Config file: %s\n' '已禁用 aria2c 下载后端。\n  配置文件: %s\n' "$f"
 }
 

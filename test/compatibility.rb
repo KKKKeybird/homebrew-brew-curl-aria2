@@ -293,6 +293,8 @@ class CompatibilityTest < Minitest::Test
     File.write(brewed, "#!/bin/bash\necho 'curl 99.0.0'\n")
     File.write(custom, "#!/bin/bash\necho 'curl 8.0.0'\n")
     File.chmod(0755, brewed, custom)
+    selector = File.join(@tmp, "curl-selection.sh")
+    FileUtils.cp(File.join(ROOT, "libexec/curl-selection.sh"), selector)
     script = <<~'BASH'
       numeric() { local a b c; IFS=. read -r a b c <<< "$1"; printf '%d%03d%03d\n' "${a:-0}" "${b:-0}" "${c:-0}"; }
       source "$HOMEBREW_LIBRARY/Homebrew/utils/tool.sh"
@@ -308,6 +310,13 @@ class CompatibilityTest < Minitest::Test
       out.lines.map(&:strip)
     end
     assert_equal [custom,"8.0.0",custom,"1"],select.call({})
+    earlier_patch = File.read(@curl)
+    File.open(selector, "a") { |file| file.puts 'HOMEBREW_SELECTED_TOOL_VERSION="8.1.0"' }
+    assert_equal [custom, "8.1.0", custom, "1"], select.call({})
+    assert_equal earlier_patch, File.read(@curl)
+    FileUtils.rm_f(selector)
+    assert_equal brewed, select.call({}).first
+    FileUtils.cp(File.join(ROOT, "libexec/curl-selection.sh"), selector)
     assert_equal brewed,select.call("HOMEBREW_FORCE_BREWED_CURL"=>"1").first
     assert_equal brewed,select.call("HOMEBREW_BREW_CURL_ARIA2_SHIM"=>"").first
     File.write(custom,"#!/bin/bash\necho 'curl 7.0.0'\n")
@@ -329,15 +338,79 @@ class CompatibilityTest < Minitest::Test
   def test_manual_repair_and_modified_patch_protection
     assert_equal 1,ctl("repair-homebrew")[2]
     enable
-    block=File.read(File.join(ROOT,"libexec/curl-selection.sh"))
+    block=File.read(File.join(ROOT,"libexec/curl-loader.sh"))
     File.write(@curl,File.read(@curl).sub(block,""))
     assert_equal 0,ctl("repair-homebrew")[2]
     assert_equal 1,File.read(@curl).scan("BEGIN brew-curl-aria2 selection").size
-    File.write(@curl,File.read(@curl).sub("# Only override the default", "# User changed: only override the default"))
+    File.write(@curl,File.read(@curl).sub("  # END brew-curl-aria2 selection v2", "  # User edit\n  # END brew-curl-aria2 selection v2"))
     before=File.read(@curl)
     _,err,rc=ctl("repair-homebrew")
     assert_equal 1,rc
     assert_includes err,"unrecognized or modified aria2 patch"
     assert_equal before,File.read(@curl)
+  end
+
+  def test_legacy_selection_migrates_during_automatic_update
+    enable
+    loader = File.read(File.join(ROOT, "libexec/curl-loader.sh"))
+    legacy = File.read(File.join(__dir__, "fixtures/curl-selection-v1.sh"))
+    pristine = File.read(@curl).sub(loader, "")
+    File.write(@curl, pristine.sub(HomebrewCompat::ANCHOR, legacy + HomebrewCompat::ANCHOR))
+
+    assert_equal 0, wrap("upgrade", "wget")[2]
+    update, upgrade = events.select { |event| event["event"] == "start" }
+    assert_equal ["update", "--auto-update"], update["args"]
+    refute update["patch"]
+    assert upgrade["patch"]
+    assert_equal pristine.sub(HomebrewCompat::ANCHOR, loader + HomebrewCompat::ANCHOR) + "\n# upstream addition\n",
+                 File.read(@curl)
+  end
+
+  def test_legacy_selection_is_reversible_with_disable
+    enable
+    loader = File.read(File.join(ROOT, "libexec/curl-loader.sh"))
+    legacy = File.read(File.join(__dir__, "fixtures/curl-selection-v1.sh"))
+    pristine = File.read(@curl).sub(loader, "")
+    File.write(@curl, pristine.sub(HomebrewCompat::ANCHOR, legacy + HomebrewCompat::ANCHOR))
+
+    assert_equal 0, ctl("disable")[2]
+    assert_equal pristine, File.read(@curl)
+    assert_equal 0, ctl("disable")[2]
+    assert_equal pristine, File.read(@curl)
+  end
+
+  def test_conflicting_patches_never_block_brew_or_leave_managed_configuration
+    enable
+    installed = File.read(@curl)
+    loader = File.read(File.join(ROOT, "libexec/curl-loader.sh"))
+    conflicts = [
+      installed.sub(loader, loader.sub("    source", "    # local edit\n    source")),
+      installed.sub("  # END brew-curl-aria2 selection v2\n", ""),
+      installed.sub(loader, loader + loader),
+    ]
+    conflicts.each do |conflict|
+      File.write(@curl, conflict)
+      [["update", "TEST_UPDATE_RC"], ["upgrade", "TEST_INSTALL_RC"]].each do |command, exit_variable|
+        FileUtils.rm_f(File.join(@prefix, "events"))
+        FileUtils.rm_f(File.join(@prefix, ".git/FETCH_HEAD"))
+        args = command == "upgrade" ? [command, "wget"] : [command]
+        _, error, code = wrap(*args, exit_variable => "23")
+        assert_equal 23, code, error
+        assert_includes error, "running the original Homebrew command"
+        assert_equal [args], events.select { |event| event["event"] == "start" }.map { |event| event["args"] }
+        assert_equal conflict, File.read(@curl).delete_suffix("\n# upstream addition\n") if command == "update"
+        File.write(@curl, conflict)
+      end
+    end
+
+    config = File.join(@config, "brew.env")
+    File.open(config, "a") { |file| file.puts "HOMEBREW_CURL_PATH=/another/downloader" }
+    _, error, code = ctl("disable")
+    assert_equal 0, code, error
+    assert_includes error, "downloader disabled"
+    assert_equal conflicts.last, File.read(@curl)
+    assert_equal "OTHER_SETTING=keep\nHOMEBREW_CURL_PATH=/another/downloader\n", File.read(config)
+    assert_equal "# user config\n", File.read(File.join(@home, ".zshrc"))
+    assert_equal 0, ctl("disable")[2]
   end
 end

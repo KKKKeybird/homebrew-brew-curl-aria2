@@ -161,6 +161,13 @@ end
         curl_upstream.write_text(curl_upstream.read_text() + "\n# isolated upstream update\n")
         git(upstream, "add", "Library/Homebrew/utils/curl.sh")
         git(upstream, "commit", "-m", "Change curl source in isolated upstream")
+        # An enabled v0.6.0 installation leaves the old inline block behind
+        # when the opt symlink starts using the new plugin.
+        local_curl = prefix / "Library/Homebrew/utils/curl.sh"
+        loader = (ROOT / "libexec/curl-loader.sh").read_text()
+        legacy = (ROOT / "test/fixtures/curl-selection-v1.sh").read_text()
+        assert loader in local_curl.read_text()
+        local_curl.write_text(local_curl.read_text().replace(loader, legacy, 1))
         formula("1.1")
         update_env = env.copy()
         update_env.pop("HOMEBREW_NO_AUTO_UPDATE")
@@ -174,6 +181,7 @@ end
         text = (prefix / "Library/Homebrew/utils/curl.sh").read_text()
         assert "# isolated upstream update" in text
         assert text.count("BEGIN brew-curl-aria2 selection") == 1
+        assert loader in text and legacy not in text
         assert git(prefix, "stash", "list") == stash_before
         log = (tmp / "backend.log").read_text()
         assert "backend=aria2c" in log

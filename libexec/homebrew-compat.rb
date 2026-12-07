@@ -19,6 +19,13 @@ class HomebrewCompat
   END_RC = "# END brew-curl-aria2 wrapper v1\n".freeze
   ANCHOR = '  HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"' + "\n"
 
+  class PatchConflict < StandardError; end
+
+  SETUP_CURL_HEADER = /^setup_curl\(\)(?: |\n)\{\n/
+  LEGACY_SELECTION_DIGESTS = %w[
+    142a29269f72723f0df7e270fb63933e9f3b786d979271ebc60091a90c009d2e
+  ].freeze
+
   def initialize(prefix, shim)
     @prefix, @shim = File.expand_path(prefix), File.expand_path(shim)
     @lib = File.dirname(File.expand_path(__FILE__))
@@ -72,24 +79,40 @@ class HomebrewCompat
     end
   end
 
+  def selection_block(original, loader)
+    prefix = "brew-curl-aria2 selection"
+    begins = original.scan(/# BEGIN #{prefix}/).size
+    ends = original.scan(/# END #{prefix}/).size
+    return nil if begins.zero? && ends.zero?
+
+    block = original[/^  # BEGIN #{prefix} v(\d+)\n.*?^  # END #{prefix} v\1\n/m]
+    function = original[/#{SETUP_CURL_HEADER}.*?^\}\n/m]
+    if begins == 1 && ends == 1 && block && original.scan(SETUP_CURL_HEADER).size == 1 &&
+       function && function.include?(block + ANCHOR) &&
+       (block == loader || LEGACY_SELECTION_DIGESTS.include?(Digest::SHA256.hexdigest(block)))
+      return block
+    end
+
+    raise PatchConflict, "unrecognized or modified aria2 patch; leaving Homebrew source unchanged"
+  end
+
   def patch(remove = false)
     path = File.join(repository, "Library/Homebrew/utils/curl.sh")
     original = File.read(path)
-    block = File.read(File.join(@lib, "curl-selection.sh"))
-    count = original.scan(/# BEGIN brew-curl-aria2 selection/).size
-    if count > 0
-      raise "unrecognized or modified aria2 patch; leaving Homebrew unchanged" unless count == 1 && original.include?(block)
-      return :applied unless remove
-      modified = original.sub(block, "")
-    else
-      return :absent if remove
-      header = /^setup_curl\(\)(?: |\n)\{\n/
-      function = original[/#{header}.*?^\}\n/m]
+    loader = File.read(File.join(@lib, "curl-loader.sh"))
+    installed = selection_block(original, loader)
+    return :applied if installed == loader && !remove
+    return :absent if installed.nil? && remove
+
+    clean = installed ? original.sub(installed, "") : original
+    modified = clean
+    unless remove
+      function = clean[/#{SETUP_CURL_HEADER}.*?^\}\n/m]
       raise "unsupported setup_curl; leaving Homebrew unchanged" unless
-        function && function.include?(ANCHOR) && original.scan(header).size == 1 && original.scan(ANCHOR).size == 1 &&
+        function && function.include?(ANCHOR) && clean.scan(SETUP_CURL_HEADER).size == 1 && clean.scan(ANCHOR).size == 1 &&
         function.include?('  select_tool curl "${HOMEBREW_MINIMUM_CURL_VERSION}"') &&
         function.include?('HOMEBREW_CURL_VERSION_PATH="${HOMEBREW_CURL}"')
-      modified = original.sub(ANCHOR, block + ANCHOR)
+      modified = clean.sub(ANCHOR, loader + ANCHOR)
     end
     atomic_write(path, modified) do |temporary|
       raise "patched curl.sh failed syntax check" unless system("/bin/bash", "-n", temporary)
@@ -131,15 +154,25 @@ class HomebrewCompat
     path
   end
 
-  def marker(add)
+  def configure_marker
     text = File.file?(@env_path) ? File.read(@env_path) : ""
-    text = text.lines.reject { |l| l.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") }.join
-    if add
-      raise "shim path cannot contain a newline" if @shim.include?("\n")
-      text += "\n" unless text.empty? || text.end_with?("\n")
-      text += "HOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n"
-    end
+    text = text.lines.reject { |line| line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") }.join
+    raise "shim path cannot contain a newline" if @shim.include?("\n")
+
+    text += "\n" unless text.empty? || text.end_with?("\n")
+    text += "HOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n"
     atomic_write(@env_path, text)
+  end
+
+  def clear_download_config
+    return unless File.file?(@env_path)
+
+    original = File.read(@env_path)
+    owned_paths = [@shim, @state["shim"]].compact.map { |shim| "HOMEBREW_CURL_PATH=#{shim}" }
+    remaining = original.lines.reject do |line|
+      line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") || owned_paths.include?(line.chomp)
+    end.join
+    atomic_write(@env_path, remaining) unless original == remaining
   end
 
   def enable
@@ -148,7 +181,7 @@ class HomebrewCompat
       @state = { "enabled" => true, "brew" => @brew, "repository" => repository,
                  "shim" => @shim, "control" => @control, "rc_files" => rc_files }
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
-      marker(true)
+      configure_marker
       repair
       @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
@@ -157,13 +190,18 @@ class HomebrewCompat
   end
 
   def disable
-    return unless File.file?(@state_path)
     locked do
+      clear_download_config
+      next if @state.empty?
+
       @state["enabled"] = false
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
-      marker(false)
       @state.fetch("rc_files", []).each { |path| edit_rc(path, false) }
-      patch(true)
+      begin
+        patch(true)
+      rescue PatchConflict => e
+        warn "brew-curl-aria2: downloader disabled; #{e.message} (#{repository}/Library/Homebrew/utils/curl.sh)."
+      end
     end
   end
 
@@ -309,6 +347,9 @@ class HomebrewCompat
       end
       # Only pass the handoff flag, not the pre-update snapshot of internal paths.
       run_child({ "HOMEBREW_AUTO_UPDATE_CHECKED" => fields[0].empty? ? nil : fields[0] }, @brew, *args)
+    rescue PatchConflict => e
+      warn "brew-curl-aria2: #{e.message}; running the original Homebrew command."
+      run_child({}, @brew, *args)
     end
   end
 
@@ -317,7 +358,14 @@ class HomebrewCompat
     puts "  Shell wrapper   : #{ENV['BREW_CURL_ARIA2_WRAPPER_LOADED'] == '1' ? 'loaded' : 'not observed in this shell'}"
     path = File.join(repository, "Library/Homebrew/utils/curl.sh")
     text = File.read(path)
-    puts "  Homebrew patch  : #{text.include?(File.read(File.join(@lib, 'curl-selection.sh'))) ? 'applied' : 'missing/unsupported'}"
+    loader = File.read(File.join(@lib, "curl-loader.sh"))
+    patch_status = begin
+      installed = selection_block(text, loader)
+      { nil => "missing/unsupported", loader => "applied" }.fetch(installed, "legacy (run repair-homebrew to migrate)")
+    rescue PatchConflict
+      "unrecognized or modified"
+    end
+    puts "  Homebrew patch  : #{patch_status}"
     selected = capture(@brew, "ruby", "-e", 'require "utils/curl"; puts Utils::Curl.curl_path')
     puts "  Selected curl   : #{selected}"
     puts "  aria2 selected  : #{selected == @shim ? 'yes' : 'no'}"
