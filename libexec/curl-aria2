@@ -467,8 +467,7 @@ args=(
   --summary-interval=0
   # keep aria2c's end-of-run result table out of Homebrew's stdout
   --download-result=hide
-  # never load the user's aria2.conf: headers, user agent, proxies and
-  # certificate checks must come from curl's arguments alone
+  # Ignore user aria2.conf while retaining the inherited proxy environment.
   --no-conf=true
   --load-cookies=
   # use the system resolver (what curl uses) instead of aria2c's own c-ares;

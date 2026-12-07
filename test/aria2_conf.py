@@ -3,11 +3,12 @@
 
 aria2c reads $XDG_CONFIG_HOME/aria2/aria2.conf (or ~/.aria2/aria2.conf) unless it is
 told not to. The shim runs it with --no-conf, so a config that adds headers, replaces
-the user agent, injects a proxy or logs URLs must have no effect: only curl's arguments
-decide the request.
+the user agent, injects a proxy or logs URLs must have no effect: curl's arguments
+and the inherited proxy environment decide the request.
 """
 import http.server
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -57,35 +58,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def hostile_config(path):
+def write_config(path, log_path, proxy_port):
     path.write_text(
         "header=X-From-Aria2-Conf: 1\n"
         "user-agent=aria2-conf-ua\n"
-        f"log={path.parent.parent}/aria2-conf.log\n"
-        # a dead proxy: if this were honoured the download could not use aria2
-        "all-proxy=http://127.0.0.1:1\n"
+        f"log={log_path}\n"
+        f"all-proxy=http://127.0.0.1:{proxy_port}\n"
     )
 
 
-with tempfile.TemporaryDirectory() as directory:
+# Keep the proxy port reserved without listening. If aria2 loads the
+# configuration, connecting to the proxy fails instead of reaching the origin.
+with tempfile.TemporaryDirectory() as directory, socket.socket() as proxy:
+    proxy.bind(("127.0.0.1", 0))
     home = Path(directory) / "home"
     (home / ".aria2").mkdir(parents=True)
-    hostile_config(home / ".aria2/aria2.conf")
     aria2_log = Path(directory) / "aria2-conf.log"
+    write_config(home / ".aria2/aria2.conf", aria2_log, proxy.getsockname()[1])
     output = Path(directory) / ("a" * 64 + "--file.incomplete")
 
     server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         env = {k: v for k, v in os.environ.items()
-               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "xdg_config_home")}
-        env.update(HOME=str(home), no_proxy="127.0.0.1", NO_PROXY="127.0.0.1",
+               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "xdg_config_home")}
+        env.update(HOME=str(home),
                    HOMEBREW_DOWNLOAD_CONCURRENCY="2",
                    HOMEBREW_BREW_CURL_ARIA2_CONNECTIONS="2",
                    HOMEBREW_BREW_CURL_ARIA2_DEBUG="1")
         result = subprocess.run(
             [str(ROOT / "libexec/curl-aria2"), "--silent", "--location",
-             "--output", str(output), f"http://127.0.0.1:{server.server_port}/file"],
+             "--retry", "0", "--output", str(output), f"http://127.0.0.1:{server.server_port}/file"],
             env=env, capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
         assert output.read_bytes() == DATA, "downloaded file does not match the source"
