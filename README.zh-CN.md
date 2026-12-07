@@ -26,6 +26,8 @@ Formula 会自动安装 aria2 依赖。单独安装不会改变 Homebrew 的下�
 
 直接调用 `/opt/homebrew/bin/brew`、GUI、其他命令及命令名前有全局选项的调用，不保证自动修复，但补丁存在时仍可能使用 aria2。没有后台监听。手动修复命令为 `brew-curl-aria2 repair-homebrew`。
 
+源码补丁从已安装的插件加载 curl 选择逻辑，修改该逻辑无需替换源码补丁。插件会自动迁移已知的旧版内联补丁。遇到手工编辑或标记损坏的补丁时，wrapper 会保留源码并让 Homebrew 继续运行。禁用时仍会清理插件配置，并提示源码里残留的补丁块。
+
 `status` 分别报告启用意图、当前是否观察到 shell 包装器、补丁状态和 Homebrew 实际选择的 curl。选中插件不意味着每个请求都用 aria2；无法保留语义的请求仍透传 curl。
 
 ## 请求处理

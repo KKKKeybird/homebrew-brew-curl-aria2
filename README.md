@@ -26,6 +26,8 @@ For terminal `install`, `upgrade`, `update`/`up`, and `update-reset`, the wrappe
 
 Direct `/opt/homebrew/bin/brew` calls, GUI calls, other commands and calls with leading global options bypass automatic repair. They may still use aria2 while the patch is present. There is no background watcher. Run `brew-curl-aria2 repair-homebrew` to restore a missing patch manually. Do not uninstall without disabling first.
 
+The source patch loads the selection logic from the installed plugin, so changes to that logic do not require replacing the patch. The plugin migrates its known legacy inline block automatically. If the patch has been edited or its markers are damaged, the wrapper leaves the block in place and lets Homebrew run. Disabling still removes the plugin’s configuration and reports any block left in the source.
+
 The patch respects `HOMEBREW_FORCE_BREWED_CURL`. `status` reports enable intent, the observed shell wrapper, patch presence and Homebrew's actual selected curl. Selecting the shim does not guarantee every request uses aria2: unsupported semantics still fall back to curl.
 
 ## Request handling

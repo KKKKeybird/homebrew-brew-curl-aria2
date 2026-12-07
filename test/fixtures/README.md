@@ -13,3 +13,5 @@ The packaged `libexec/reviewed-auto-update.sh` is the unmodified upstream
 `Library/Homebrew/utils/auto-update.sh` from commit
 `42556c92849ba3256534196f2c4c9411bd67e5f5`. The compatibility tests also
 use it as their reference script.
+
+`curl-selection-v1.sh` is the exact inline patch shipped by brew-curl-aria2 v0.6.0.

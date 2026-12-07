@@ -1,4 +1,3 @@
-  # BEGIN brew-curl-aria2 selection v1
   # Only override the default selection for this plugin, never another override.
   local aria2_path="${HOMEBREW_BREW_CURL_ARIA2_SHIM:-}" aria2_version
   if [[ -z "${HOMEBREW_FORCE_BREWED_CURL}" && -n "${aria2_path}" &&
@@ -16,4 +15,3 @@
       fi
     fi
   fi
-  # END brew-curl-aria2 selection v1
