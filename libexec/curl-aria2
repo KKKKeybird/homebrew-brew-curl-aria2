@@ -467,6 +467,8 @@ args=(
   --summary-interval=0
   # keep aria2c's end-of-run result table out of Homebrew's stdout
   --download-result=hide
+  # Ignore user aria2.conf while retaining the inherited proxy environment.
+  --no-conf=true
   --load-cookies=
   # use the system resolver (what curl uses) instead of aria2c's own c-ares;
   # on networks with split DNS / a transparent proxy, c-ares can fail to
@@ -544,10 +546,10 @@ invoke_aria2() {
     # console output, while silent Homebrew jobs poll the staged file.
     if [ "$show_readout" = 1 ]; then
       printf '%s\n  out=data\n' "$download_url" |
-        "${aria2_runner[@]}" "${args[@]}" --no-conf=true --input-file=- --stderr=true 2>&1
+        "${aria2_runner[@]}" "${args[@]}" --input-file=- --stderr=true 2>&1
     else
       printf '%s\n  out=data\n' "$download_url" |
-        "${aria2_runner[@]}" "${args[@]}" --no-conf=true --input-file=- >/dev/null 2>&1
+        "${aria2_runner[@]}" "${args[@]}" --input-file=- >/dev/null 2>&1
     fi
     return "${PIPESTATUS[1]}"
   fi
