@@ -56,6 +56,7 @@ HOMEBREW_BREW_CURL_ARIA2_SPLITS=8
 HOMEBREW_BREW_CURL_ARIA2_CHUNK=1M
 ```
 
+Homebrew downloads run aria2c with its configuration file disabled, and netrc support disabled too: `~/.netrc` is never consulted, because curl reads it only when asked with `-n`. Credentials must come from the request curl builds.
 Homebrew downloads run aria2c with its configuration file disabled. Proxy and TLS settings in `$XDG_CONFIG_HOME/aria2/aria2.conf` or `~/.aria2/aria2.conf` do not apply. To use a proxy for Homebrew, export these lowercase variables in the shell that launches Brew or set them in Homebrew's user environment file (`$XDG_CONFIG_HOME/homebrew/brew.env`, or `~/.homebrew/brew.env` when `XDG_CONFIG_HOME` is unset).
 
 ```sh

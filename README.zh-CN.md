@@ -54,6 +54,7 @@ HOMEBREW_BREW_CURL_ARIA2_SPLITS=8
 HOMEBREW_BREW_CURL_ARIA2_CHUNK=1M
 ```
 
+Homebrew 下载时会禁用 aria2c 的配置文件，也不读取 `~/.netrc`（curl 只有在 `-n` 时才会读取它）。凭据必须来自 curl 实际构造的请求。
 Homebrew 下载时会禁用 aria2c 的配置文件。`$XDG_CONFIG_HOME/aria2/aria2.conf` 和 `~/.aria2/aria2.conf` 里的代理和 TLS 设置不会应用。如需让 Homebrew 使用代理，请在启动 Brew 的 shell 中导出以下小写变量，或将它们写入 Homebrew 的用户环境文件（`$XDG_CONFIG_HOME/homebrew/brew.env`，未设置 `XDG_CONFIG_HOME` 时为 `~/.homebrew/brew.env`）。
 
 ```sh
