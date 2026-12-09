@@ -397,6 +397,25 @@ in_homebrew "$root" "$root/bin/brew-curl-aria2" enable >"$root/enable2.out" 2>&1
 grep -qx "HOMEBREW_CURL_PATH=$opt_shim" "$root/config/homebrew/brew.env" ||
   fail 'a deleted-keg path should be rewritten to the opt shim'
 
+# 3. A state file that describes another, valid Homebrew must not be modified.
+a="$fixture/instance-a"
+b="$fixture/instance-b"
+make_homebrew "$a"
+make_homebrew "$b"
+a="$(cd -P "$a" && pwd -P)"
+b="$(cd -P "$b" && pwd -P)"
+install_keg "$a" 1.0.0
+printf '{"enabled":true,"mode":"patched","brew":"%s","repository":"%s","shim":"%s","control":"%s","rc_files":[]}\n' \
+  "$b/bin/brew" "$b" "$b/opt/brew-curl-aria2/libexec/curl-aria2" "$b/opt/brew-curl-aria2/bin/brew-curl-aria2" \
+  >"$a/config/homebrew/brew-curl-aria2.json"
+in_homebrew "$a" "$a/bin/brew-curl-aria2" enable >"$a/enable.out" 2>&1 &&
+  fail 'enable should refuse to configure the installation the state file names'
+grep -q "$b" "$a/enable.out" || fail 'the refusal should name the other installation'
+grep -q 'refusing to change that installation' "$a/enable.out" || fail 'the refusal should say what it declined to do'
+[ "$(markers "$b/Library/Homebrew/utils/curl.sh")" = 0 ] || fail 'the other Homebrew must stay unpatched'
+grep -q '^HOMEBREW_CURL_PATH=' "$a/config/homebrew/brew.env" 2>/dev/null &&
+  fail 'the selected Homebrew must not gain a downloader setting'
+
 # 4. Failed resolution on enable: no brew.env, no state, no rc file.
 root="$fixture/noprefix"
 make_homebrew "$root"

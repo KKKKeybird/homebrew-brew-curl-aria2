@@ -48,6 +48,80 @@ class HomebrewCompat
     output.strip
   end
 
+  def resolved_prefix
+    @resolved_prefix ||= File.realpath(@prefix)
+  rescue StandardError
+    @resolved_prefix ||= @prefix
+  end
+
+  def same_file?(one, other)
+    File.exist?(one) && File.exist?(other) && File.identical?(one, other)
+  rescue StandardError
+    false
+  end
+
+  # The state file is per user, not per prefix, so it can describe a different
+  # Homebrew than the one this invocation resolved. A recorded install counts as
+  # ours when its brew reports this prefix - a keg's bin/brew is not
+  # <prefix>/bin/brew, so the path alone cannot decide - or when its repository
+  # lies inside it.
+  def state_instance
+    brew = @state["brew"]
+    repo = @state["repository"]
+    return nil if brew.nil? && repo.nil?
+
+    { "brew" => brew, "repository" => repo,
+      "prefix" => brew ? File.dirname(File.dirname(brew)) : repo }
+  end
+
+  def instance_owned?
+    instance = state_instance
+    return true if instance.nil?
+
+    brew = instance["brew"]
+    if brew && File.executable?(brew)
+      reported = begin
+        capture(brew, "--prefix")
+      rescue StandardError
+        nil
+      end
+      return File.realpath(reported) == resolved_prefix if reported && File.directory?(reported)
+    end
+    repo = instance["repository"]
+    return false unless repo && File.directory?(repo)
+
+    real = File.realpath(repo)
+    real == resolved_prefix || real.start_with?(resolved_prefix + File::SEPARATOR)
+  rescue StandardError
+    false
+  end
+
+  # Called before anything that writes brew.env, curl.sh or a shell rc file.
+  # Silently retargeting those at the other installation is worse than failing.
+  def validate_instance!
+    return if instance_owned?
+
+    instance = state_instance
+    raise "the state file #{@state_path} describes Homebrew at #{instance['prefix']}, but this " \
+          "command resolved #{resolved_prefix}; refusing to change that installation. Run " \
+          "HOMEBREW_PREFIX=#{instance['prefix']} #{@control} disable, or remove #{@state_path} " \
+          "if that Homebrew is gone."
+  end
+
+  # HOMEBREW_CURL_PATH is ours when it names this plugin's shim, a shim recorded
+  # earlier, or any release of the plugin under the resolved prefix. A keg
+  # upgrade moves the Cellar path, so exact string comparison cannot decide.
+  def owned_download_path?(value)
+    return false if value.nil? || value.empty?
+
+    return true if !@shim.to_s.empty? && value == @shim
+    return true if @state["shim"] && value == @state["shim"]
+    return true if same_file?(value, @shim)
+
+    prefix = Regexp.escape(resolved_prefix)
+    value.match?(%r{\A#{prefix}/(?:opt/brew-curl-aria2/libexec/curl-aria2|Cellar/brew-curl-aria2/[^/]+/libexec/curl-aria2)\z})
+  end
+
   def repository
     @repo ||= capture(@brew, "--repository")
     raise "invalid Homebrew repository" unless File.directory?(File.join(@repo, "Library/Homebrew"))
@@ -192,14 +266,15 @@ class HomebrewCompat
     return unless File.file?(@env_path)
 
     original = File.read(@env_path)
-    owned_paths = [@shim, @state["shim"]].compact.map { |shim| "HOMEBREW_CURL_PATH=#{shim}" }
     remaining = original.lines.reject do |line|
-      line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") || owned_paths.include?(line.chomp)
+      line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") ||
+        (line.start_with?("HOMEBREW_CURL_PATH=") && owned_download_path?(line.chomp.split("=", 2)[1]))
     end.join
     atomic_write(@env_path, remaining) unless original == remaining
   end
 
   def enable
+    validate_instance!
     repository
     locked do
       previous_rc = @state.fetch("rc_files", [])
@@ -250,6 +325,7 @@ class HomebrewCompat
   end
 
   def disable
+    validate_instance!
     locked do
       clear_download_config
       next if @state.empty?
@@ -267,8 +343,11 @@ class HomebrewCompat
   end
 
   def enabled?
-    @state["enabled"] == true && File.file?(@env_path) &&
-      File.read(@env_path).lines.any? { |l| l.chomp == "HOMEBREW_CURL_PATH=#{@state['shim']}" }
+    return false unless @state["enabled"] == true && File.file?(@env_path)
+
+    File.read(@env_path).lines.any? do |line|
+      line.start_with?("HOMEBREW_CURL_PATH=") && owned_download_path?(line.chomp.split("=", 2)[1])
+    end
   end
 
   def runtime_env
@@ -298,7 +377,7 @@ class HomebrewCompat
   end
 
   def update(env, args)
-    if mode == "patched"
+    if mode == "patched" && instance_owned?
       begin
         patch(true)
       rescue StandardError => e
@@ -310,7 +389,7 @@ class HomebrewCompat
     begin
       run_child(env, @brew, *args)
     ensure
-      repair if enabled? && mode == "patched"
+      repair if enabled? && mode == "patched" && instance_owned?
     end
   end
 
@@ -415,7 +494,7 @@ class HomebrewCompat
         return rc if rc >= 128
         warn "brew-curl-aria2: automatic update failed (#{rc}); continuing with available Homebrew data." unless rc == 0
       else
-        repair
+        repair if instance_owned?
       end
       # Only pass the handoff flag, not the pre-update snapshot of internal paths.
       run_child({ "HOMEBREW_AUTO_UPDATE_CHECKED" => fields[0].empty? ? nil : fields[0] }, @brew, *args)
@@ -437,6 +516,10 @@ class HomebrewCompat
 
   def status
     puts "  Enable intent   : #{@state['enabled'] == true ? 'enabled' : 'disabled'}"
+    unless instance_owned?
+      warn "brew-curl-aria2: the state file describes Homebrew at #{state_instance['prefix']}, " \
+           "not #{resolved_prefix}; showing the recorded installation, not this one."
+    end
     puts "  Shell wrapper   : #{ENV['BREW_CURL_ARIA2_WRAPPER_LOADED'] == '1' ? 'loaded' : 'not observed in this shell'}"
     puts "  Mode            : #{mode_description}"
     path = patch_path
@@ -489,6 +572,7 @@ class HomebrewCompat
     when "disable" then disable
     when "repair-homebrew"
       locked do
+        validate_instance!
         raise "plugin is disabled; run enable first" unless enabled?
         if mode == "legacy-env"
           puts "This Homebrew selects HOMEBREW_CURL_PATH directly; no patch is needed."
@@ -498,7 +582,9 @@ class HomebrewCompat
       end
     when "status" then status
     when "wrap" then return wrap(args)
-    when "test" then locked { test(args.fetch(0)) }
+    when "test"
+      validate_instance!
+      locked { test(args.fetch(0)) }
     else raise "unknown compatibility command"
     end
     0
