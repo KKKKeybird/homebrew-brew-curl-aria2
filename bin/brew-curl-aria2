@@ -34,15 +34,18 @@ resolve_self() {
   printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
 }
 
+# The physical entry point. It answers "which Homebrew am I part of" and nothing
+# else: after an upgrade it is a versioned Cellar path, so it must never be
+# persisted.
 SELF="$(resolve_self "$0" 2>/dev/null || printf '%s' "$0")"
 PREFIX=""
 SHIM=""
 
 prefix_has_brew() { [ -n "${1:-}" ] && [ -x "$1/bin/brew" ]; }
 
-# Environment values also have to agree that the directory is their prefix. That
-# rejects a stale HOMEBREW_PREFIX left behind by a Homebrew that moved or went
-# away, and a path that merely happens to exist.
+# A candidate also has to agree that the directory is its prefix. That rejects a
+# stale HOMEBREW_PREFIX left behind by a Homebrew that moved or went away, and a
+# path that merely happens to exist.
 prefix_agrees() { # $1: candidate prefix
   local reported
   prefix_has_brew "$1" || return 1
@@ -53,58 +56,88 @@ prefix_agrees() { # $1: candidate prefix
   [ "$(cd -P "$reported" 2>/dev/null && pwd -P)" = "$(cd -P "$1" && pwd -P)" ]
 }
 
-# A keg install is <prefix>/Cellar/brew-curl-aria2/<version>/bin/brew-curl-aria2.
-# That layout names the Homebrew this script was installed into, so it outranks
-# anything the environment says.
-prefix_from_self() {
+# A keg install is <prefix>/Cellar/<name>/<version>/bin/<file>; Homebrew keeps a
+# version-independent <prefix>/opt/<name> link beside it.
+keg_prefix() {
   case "$SELF" in
     */Cellar/*/*/bin/*) printf '%s\n' "${SELF%%/Cellar/*}" ;;
     *) return 1 ;;
   esac
 }
 
+# The shim path we are allowed to persist in brew.env, the state file and the
+# shell wrapper. For a keg install that is the opt link, so an upgrade which
+# deletes the old keg cannot strand a recorded path. A source checkout has no
+# opt link, and its own libexec directory is already version-independent.
+stable_shim() {
+  if keg_prefix >/dev/null 2>&1; then
+    printf '%s\n' "$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2"
+  else
+    printf '%s\n' "$(cd -P "$(dirname "$SELF")/.." 2>/dev/null && pwd)/libexec/curl-aria2"
+  fi
+}
+
+# True when $1 is a shim this plugin owns on this machine: the one we would
+# install, the same file under another spelling, or any release of this plugin
+# under the resolved prefix - including a keg Homebrew has already deleted.
+owned_shim_path() {
+  local value="${1:-}"
+  [ -n "$value" ] || return 1
+  if [ -n "$SHIM" ]; then
+    [ "$value" = "$SHIM" ] && return 0
+    [ -e "$value" ] && [ -e "$SHIM" ] && [ "$value" -ef "$SHIM" ] && return 0
+  fi
+  case "$value" in
+    "$PREFIX"/opt/brew-curl-aria2/libexec/curl-aria2) return 0 ;;
+    "$PREFIX"/Cellar/brew-curl-aria2/*/libexec/curl-aria2) return 0 ;;
+  esac
+  return 1
+}
+
+# Discovery: the install this script belongs to, then an environment value that
+# proves itself, then the brew on PATH. Platform defaults are only used when the
+# environment said nothing (see require_prefix).
 resolve_prefix() {
-  local candidate brew_bin
-  candidate="$(prefix_from_self)" && prefix_has_brew "$candidate" && { printf '%s\n' "$candidate"; return 0; }
+  local candidate brew_bin self_prefix
+  self_prefix="$(keg_prefix)" && prefix_agrees "$self_prefix" && { printf '%s\n' "$self_prefix"; return 0; }
   if prefix_agrees "${HOMEBREW_PREFIX:-}"; then printf '%s\n' "$HOMEBREW_PREFIX"; return 0; fi
   brew_bin="$(command -v brew 2>/dev/null || true)"
   if [ -n "$brew_bin" ]; then
     candidate="$("$brew_bin" --prefix 2>/dev/null || true)"
     prefix_agrees "$candidate" && { printf '%s\n' "$candidate"; return 0; }
   fi
-  # The environment named a prefix this script cannot use. Guessing a default
-  # now could configure a different Homebrew than the user meant, so stop.
-  [ -z "${HOMEBREW_PREFIX:-}" ] || return 1
-  for candidate in /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
-    prefix_agrees "$candidate" && { printf '%s\n' "$candidate"; return 0; }
-  done
-  return 1
-}
-
-find_shim() {
-  local installed="$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2"
-  local sibling
-  sibling="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd)/libexec/curl-aria2"
-  for candidate in "$sibling" "$installed"; do
-    if [ -x "$candidate" ]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
   return 1
 }
 
 # Resolution stays lazy so --help works where no Homebrew can be found, and a
 # failed lookup never writes anything: the commands below simply do not run.
 require_prefix() {
-  local resolved
+  local resolved candidate hits
   [ -n "$PREFIX" ] && return 0
-  resolved="$(resolve_prefix)" ||
-    die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
+  resolved="$(resolve_prefix)" && PREFIX="$resolved"
+  if [ -z "$PREFIX" ]; then
+    # The environment named a prefix this script cannot use. Guessing a default
+    # now could configure a Homebrew the user did not mean, so stop.
+    if [ -n "${HOMEBREW_PREFIX:-}" ]; then
+      die 'HOMEBREW_PREFIX=%s is not a usable Homebrew prefix. Correct or unset it.' 'HOMEBREW_PREFIX=%s 不是可用的 Homebrew 前缀；请修正或取消该变量。' "$HOMEBREW_PREFIX"
+    fi
+    hits=""
+    for candidate in /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+      prefix_agrees "$candidate" && hits="$hits $candidate"
+    done
+    # shellcheck disable=SC2086
+    set -- $hits
+    case $# in
+      0) die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。' ;;
+      1) PREFIX="$1" ;;
+      *) die 'Several Homebrew installations found:%s. Set HOMEBREW_PREFIX to choose one.' '发现多个 Homebrew 安装：%s。请用 HOMEBREW_PREFIX 指定其中一个。' "$hits" ;;
+    esac
+  fi
   # One canonical spelling, so paths built from it compare and match.
-  PREFIX="$(cd -P "$resolved" 2>/dev/null && pwd -P)" ||
+  PREFIX="$(cd -P "$PREFIX" 2>/dev/null && pwd -P)" ||
     die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
-  SHIM="$(find_shim || true)"
+  SHIM="$(stable_shim)"
+  [ -x "$SHIM" ] || SHIM=""
   return 0
 }
 
@@ -177,7 +210,10 @@ cmd_enable() {
   [ -w "$f" ] || die '%s is not writable.' '%s 不可写' "$f"
 
   existing="$(grep '^HOMEBREW_CURL_PATH=' "$f" 2>/dev/null || true)"
-  if [ -n "$existing" ] && [ "$existing" != "HOMEBREW_CURL_PATH=$SHIM" ]; then
+  # Our own path may have moved: 0.6.3 and earlier recorded the opt shim, a keg
+  # upgrade moves the Cellar path. Rewrite those instead of refusing, and keep
+  # refusing a genuinely foreign downloader.
+  if [ -n "$existing" ] && ! owned_shim_path "${existing#HOMEBREW_CURL_PATH=}"; then
     die '%s already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling.' '%s 已设置其他 HOMEBREW_CURL_PATH；请先自行处理该配置' "$f"
   fi
   if [ "$existing" = "HOMEBREW_CURL_PATH=$SHIM" ]; then

@@ -306,3 +306,108 @@ printf 'https://example.test/file' >"$legacy/url"
 grep -q '0' "$fixture/repair.out" || fail 'repeated repair not harmless'
 
 printf 'PASS: routing, fallback cleanup, and config preservation\n'
+
+# --- installed layouts, upgrades and multiple Homebrew instances -------------
+# Each scenario gets its own sandbox: a real fake Homebrew with its own brew,
+# curl.sh and cache, so state, brew.env and rc files start empty and a second
+# installation is genuinely valid rather than a nonexistent path.
+make_homebrew() { # $1: root
+  local root="$1"
+  mkdir -p "$root/bin" "$root/Library/Homebrew/utils" "$root/cache" \
+           "$root/home" "$root/config/homebrew" "$root/opt/curl/bin"
+  printf '#!/bin/bash\ncase "$1" in\n  --prefix|--repository) printf "%%s\\n" "%s" ;;\n  --cache) printf "%%s/cache\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' \
+    "$root" "$root" >"$root/bin/brew"
+  chmod +x "$root/bin/brew"
+  cp "$repo/test/fixtures/homebrew-curl.sh" "$root/Library/Homebrew/utils/curl.sh"
+  cp "$fixture/opt/curl/bin/curl" "$root/opt/curl/bin/curl"
+  cp "$fixture/bin/aria2c" "$root/bin/aria2c"
+}
+
+install_keg() { # $1: root, $2: version
+  local root="$1" version="$2" keg
+  keg="$root/Cellar/brew-curl-aria2/$version"
+  mkdir -p "$keg/bin" "$keg/libexec" "$root/opt"
+  cp "$repo/bin/brew-curl-aria2" "$keg/bin/brew-curl-aria2"
+  cp "$repo"/libexec/* "$keg/libexec/"
+  chmod +x "$keg/bin/brew-curl-aria2"
+  rm -f "$root/opt/brew-curl-aria2"
+  ln -s "../Cellar/brew-curl-aria2/$version" "$root/opt/brew-curl-aria2"
+  ln -sfn "../opt/brew-curl-aria2/bin/brew-curl-aria2" "$root/bin/brew-curl-aria2"
+}
+
+in_homebrew() { # $1: root, rest: command
+  local root="$1"
+  shift
+  env HOMEBREW_PREFIX="$root" HOME="$root/home" XDG_CONFIG_HOME="$root/config" \
+      XDG_CACHE_HOME="$root/cache" PATH="$root/bin:/usr/bin:/bin" "$@"
+}
+
+markers() { grep -c 'BEGIN brew-curl-aria2' "$1" 2>/dev/null || true; }
+
+# 1. Installed through bin -> opt -> Cellar, enabled, then upgraded: the opt link
+#    is repointed and the old keg deleted. Every recorded path must still work.
+root="$fixture/keg"
+make_homebrew "$root"
+root="$(cd -P "$root" && pwd -P)"
+install_keg "$root" 1.0.0
+in_homebrew "$root" "$root/bin/brew-curl-aria2" enable >"$root/enable.out" 2>&1 ||
+  { sed 's/^/    /' "$root/enable.out"; fail 'enable through the installed symlink failed'; }
+shim="$(sed -n 's/^HOMEBREW_CURL_PATH=//p' "$root/config/homebrew/brew.env")"
+case "$shim" in
+  "$root"/opt/brew-curl-aria2/libexec/curl-aria2) ;;
+  *) fail "brew.env should record the stable opt shim, got '$shim'" ;;
+esac
+grep -q "BREW_CURL_ARIA2_CONTROL=$root/opt/brew-curl-aria2/bin/brew-curl-aria2" "$root/home/.zshrc" ||
+  fail 'the wrapper should call the stable control path'
+grep -q "\"shim\": \"$root/opt/brew-curl-aria2/libexec/curl-aria2\"" "$root/config/homebrew/brew-curl-aria2.json" ||
+  fail 'state should record the stable shim'
+
+install_keg "$root" 2.0.0
+rm -rf "$root/Cellar/brew-curl-aria2/1.0.0"
+[ -x "$shim" ] || fail 'the recorded shim should survive an upgrade that deletes the old keg'
+in_homebrew "$root" env BREW_CURL_ARIA2_DEBUG=1 "$shim" --fail --location --silent --show-error \
+  --output "$root/after-upgrade" https://example.test/file 2>"$root/after-upgrade.log" ||
+  fail 'the recorded shim should still download after an upgrade'
+grep -q 'backend=aria2c' "$root/after-upgrade.log" || fail 'the post-upgrade download should use aria2c'
+[ "$(cat "$root/after-upgrade")" = 'aria2 result' ] || fail 'the post-upgrade download payload is wrong'
+
+# 2. Upgrading from an existing opt-based configuration, and from a state file
+#    that still names the Cellar keg the opt link replaced.
+root="$fixture/optconfig"
+make_homebrew "$root"
+root="$(cd -P "$root" && pwd -P)"
+install_keg "$root" 1.0.0
+opt_shim="$root/opt/brew-curl-aria2/libexec/curl-aria2"
+printf 'HOMEBREW_CURL_PATH=%s\n' "$opt_shim" >"$root/config/homebrew/brew.env"
+printf '{"enabled":true,"mode":"patched","brew":"%s","repository":"%s","shim":"%s","control":"%s","rc_files":[]}\n' \
+  "$root/bin/brew" "$root" "$opt_shim" "$root/opt/brew-curl-aria2/bin/brew-curl-aria2" \
+  >"$root/config/homebrew/brew-curl-aria2.json"
+in_homebrew "$root" "$root/bin/brew-curl-aria2" enable >"$root/enable.out" 2>&1 ||
+  { sed 's/^/    /' "$root/enable.out"; fail 'enable should accept an existing opt-based configuration'; }
+grep -qx "HOMEBREW_CURL_PATH=$opt_shim" "$root/config/homebrew/brew.env" ||
+  fail 'an existing opt-based configuration should be kept as is'
+
+stale="$root/Cellar/brew-curl-aria2/0.9.0/libexec/curl-aria2"
+printf 'HOMEBREW_CURL_PATH=%s\n' "$stale" >"$root/config/homebrew/brew.env"
+printf '{"enabled":true,"mode":"patched","brew":"%s","repository":"%s","shim":"%s","control":"%s","rc_files":[]}\n' \
+  "$root/bin/brew" "$root" "$stale" "$root/opt/brew-curl-aria2/bin/brew-curl-aria2" \
+  >"$root/config/homebrew/brew-curl-aria2.json"
+in_homebrew "$root" "$root/bin/brew-curl-aria2" enable >"$root/enable2.out" 2>&1 ||
+  { sed 's/^/    /' "$root/enable2.out"; fail 'enable should migrate a deleted-keg path instead of refusing'; }
+grep -qx "HOMEBREW_CURL_PATH=$opt_shim" "$root/config/homebrew/brew.env" ||
+  fail 'a deleted-keg path should be rewritten to the opt shim'
+
+# 4. Failed resolution on enable: no brew.env, no state, no rc file.
+root="$fixture/noprefix"
+make_homebrew "$root"
+root="$(cd -P "$root" && pwd -P)"
+cp "$repo/bin/brew-curl-aria2" "$root/loose"
+HOMEBREW_PREFIX="$root/nonexistent" HOME="$root/home" XDG_CONFIG_HOME="$root/config" \
+  XDG_CACHE_HOME="$root/cache" PATH=/usr/bin:/bin "$root/loose" enable >"$root/enable.out" 2>&1 &&
+  fail 'enable should fail when no Homebrew prefix can be resolved'
+grep -q 'HOMEBREW_PREFIX' "$root/enable.out" || fail 'the failure should name HOMEBREW_PREFIX'
+[ ! -e "$root/config/homebrew/brew.env" ] || fail 'a failed resolution must not create brew.env'
+[ ! -e "$root/config/homebrew/brew-curl-aria2.json" ] || fail 'a failed resolution must not write state'
+[ ! -e "$root/home/.zshrc" ] || fail 'a failed resolution must not touch shell rc files'
+
+printf 'PASS: installed layouts, upgrades, and instance isolation\n'
