@@ -104,6 +104,7 @@ create_dirs=0
 post=0
 head=0
 dump_header=0
+dump_header_file=""
 resume=0
 headers=()
 header_count=0
@@ -174,7 +175,10 @@ while [ $# -gt 0 ]; do
     --head|-I)
       head=1; shift ;;
     --dump-header|-D)
-      dump_header=1; shift; if [ $# -gt 0 ]; then shift; fi ;;
+      [ $# -gt 1 ] || to_curl "missing-value:$1"
+      dump_header=1
+      dump_header_file="$2"
+      shift 2 ;;
     --progress-bar)
       # This changes curl's meter style but does not undo --silent.
       progress_bar=1; shift ;;
@@ -221,7 +225,16 @@ fi
 [ "$location" = 1 ] || to_curl "no-location-option"
 [ "$post" = 0 ] || to_curl "request-with-body"
 [ "$head" = 0 ] || to_curl "head-request"
-[ "$dump_header" = 0 ] || to_curl "header-dump"
+# A header dump is not by itself a reason to use curl: Homebrew passes one
+# alongside --output when it wants the response headers of a real download
+# (deferred filename and size). Only a dump to stdout, or onto the download
+# destination itself, still needs curl to serve the request.
+if [ "$dump_header" = 1 ]; then
+  [ -n "$dump_header_file" ] || to_curl "header-dump"
+  [ "$dump_header_file" != - ] || to_curl "header-dump"
+  # Compare literally: the destination name must not be used as a glob pattern.
+  [ "$dump_header_file" != "$out" ] || to_curl "header-dump-overlaps-output"
+fi
 if [ "$header_count" -gt 0 ]; then
   for h in "${headers[@]}"; do
     case "$(printf '%s' "${h%%:*}" | tr '[:upper:]' '[:lower:]')" in
@@ -285,6 +298,9 @@ if [ "$stdin_header" = 1 ] || [ -n "$auth_header" ]; then
     END { exit (bad || NR != 1) }
   ' "$auth_file" || to_curl "unsupported-auth-header"
   authenticated=1
+  # Satisfying a header dump would need a second request carrying the same
+  # credentials. Homebrew never asks for one, so keep this combination on curl.
+  [ "$dump_header" = 0 ] || to_curl "auth-header-dump"
 fi
 
 private_https_url() {
@@ -300,6 +316,17 @@ private_https_url() {
   esac
 }
 
+# Homebrew parses the last response block of a --dump-header file for
+# content-disposition, content-length and friends. Only a real success response
+# is useful there; whenever this returns false the request belongs to curl,
+# which writes the dump itself.
+header_dump_usable() {
+  local status
+  status="$(awk 'tolower($1) ~ /^http\// { s = $2 } END { print s }' "$1" 2>/dev/null | tr -d '\r')"
+  case "$status" in 2[0-9][0-9]) return 0 ;; esac
+  return 1
+}
+
 probe_curl() {
   if [ "$authenticated" = 1 ]; then
     printf 'url = "%s"\n' "$probe_url" | "$real_curl" "${probe_args[@]}" "$@" --config -
@@ -313,7 +340,8 @@ probe_curl() {
 # times. The one-byte cap rejects a known full-file response before its body.
 # curl is used only for this bounded capability check; aria2 owns the file.
 probe_range_support() {
-  local probe_dir probe_result probe_rc probe_code probe_size probe_range redirect redirect_rc h
+  local probe_dir probe_result probe_rc probe_code probe_size probe_range head_disposition
+  local range_disposition range_total redirect redirect_rc h
   local probe_url="$url"
   local common_args=(--disable --globoff --silent --max-time 20
     --connect-timeout "${connect_timeout:-10}")
@@ -353,14 +381,26 @@ probe_range_support() {
     probe_rc=$?
     probe_code="${probe_result%%$'\n'*}"
     probe_size="$(awk '/^HTTP\// {s=""} tolower($1)=="content-length:" {s=$2; sub(/\r$/, "", s)} END {print s}' "$probe_dir/headers" 2>/dev/null)"
+    head_disposition="$(awk '/^HTTP\// {value=""} tolower($1)=="content-disposition:" {$1=""; sub(/^[[:space:]]+/, ""); sub(/\r$/, ""); value=$0} END {print value}' "$probe_dir/headers" 2>/dev/null)"
     if [ "$probe_rc" = 0 ] && [ "$probe_code" = 200 ] && [[ "$probe_size" =~ ^[0-9]+$ ]] && [ "$probe_size" != 0 ]; then
-      probe_result="$(probe_curl --range 0-0 --max-filesize 1 2>/dev/null)"
+      # Separate dump file: this 1-byte request must not overwrite the HEAD
+      # response chain that a Homebrew --dump-header download parses.
+      probe_result="$(probe_curl --range 0-0 --max-filesize 1 --dump-header "$probe_dir/range-headers" 2>/dev/null)"
       probe_rc=$?
       probe_code="${probe_result%%$'\n'*}"
-      probe_range="$(awk '/^HTTP\// {r=""} tolower($1)=="content-range:" {r=$2 " " $3; sub(/\r$/, "", r)} END {print r}' "$probe_dir/headers" 2>/dev/null)"
+      probe_range="$(awk '/^HTTP\// {r=""} tolower($1)=="content-range:" {r=$2 " " $3; sub(/\r$/, "", r)} END {print r}' "$probe_dir/range-headers" 2>/dev/null)"
+      range_disposition="$(awk '/^HTTP\// {value=""} tolower($1)=="content-disposition:" {$1=""; sub(/^[[:space:]]+/, ""); sub(/\r$/, ""); value=$0} END {print value}' "$probe_dir/range-headers" 2>/dev/null)"
+      range_total="${probe_range##*/}"
       if [ "$probe_rc" = 0 ] && [ "$probe_code" = 206 ] &&
          [ "$probe_range" = "bytes 0-0/$probe_size" ] &&
          [ -f "$probe_dir/body" ] && [ "$(wc -c <"$probe_dir/body" | tr -d ' ')" = 1 ]; then
+        if [ -n "$dump_header_file" ]; then
+          [ "$range_disposition" = "$head_disposition" ] && [ "$range_total" = "$probe_size" ] ||
+            to_curl "header-dump-metadata-mismatch"
+          header_dump_usable "$probe_dir/headers" || to_curl "header-dump-unavailable"
+          cp -- "$probe_dir/headers" "$dump_header_file" || to_curl "header-dump-write-failed"
+          log "header-dump filled from the validated range probe"
+        fi
         range_ok=1
         # Reuse the validated final URL so every worker does not repeat the
         # redirect chain and race to reserve the same initial piece.
@@ -370,8 +410,13 @@ probe_range_support() {
         fi
       fi
     fi
-    rm -f -- "$probe_dir/headers" "$probe_dir/body"
+    if [ -n "$dump_header_file" ] && [ "$range_ok" != 1 ]; then
+      to_curl "header-dump-unavailable"
+    fi
+    rm -f -- "$probe_dir/headers" "$probe_dir/range-headers" "$probe_dir/body"
     rmdir -- "$probe_dir" 2>/dev/null || true
+  elif [ -n "$dump_header_file" ]; then
+    to_curl "header-dump-unavailable"
   fi
 }
 

@@ -156,7 +156,7 @@ cmd_test() {
   local url="${1:-https://mirrors.ustc.edu.cn/homebrew-bottles/api/formula/jq.json}"
   [ -n "$SHIM" ] || die 'curl-aria2 shim not found.' '找不到 curl-aria2 shim'
 
-  local dir out log
+  local dir out log rc=0
   dir="$(mktemp -d)"
   out="$dir/out.json"
   log="$dir/shim.log"
@@ -166,7 +166,15 @@ cmd_test() {
     --header 'Accept-Language: en' \
     --user-agent "brew-curl-aria2/$VERSION selftest" \
     --progress-bar --retry 3 --remote-time \
-    --output "$out" "$url" 2>"$log"
+    --output "$out" "$url" 2>"$log" || rc=$?
+  # A failed transfer still logs backend=aria2c, so the log alone cannot prove
+  # the download worked; the exit status decides.
+  if [ "$rc" -ne 0 ]; then
+    message '   FAIL The download failed (shim exit %s).\n' '   FAIL 下载失败（shim 退出码 %s）：\n' "$rc"
+    sed 's/^/        /' "$log"
+    rm -rf "$dir"
+    return 1
+  fi
   if grep -q 'backend=aria2c' "$log"; then
     message '   PASS aria2c downloaded %s bytes\n' '   PASS aria2c 接管，下载 %s 字节\n' "$(wc -c <"$out" | tr -d ' ')"
   else

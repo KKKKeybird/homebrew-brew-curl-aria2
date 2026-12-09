@@ -77,11 +77,23 @@ try:
     with tempfile.TemporaryDirectory(prefix="aria2-real-homebrew-", dir=os.environ.get("BREW_CURL_ARIA2_TEST_TMPDIR", ROOT.parent)) as temporary:
         tmp = Path(temporary)
         upstream, prefix, core_upstream = tmp / "upstream", tmp / "prefix", tmp / "core-upstream"
+        headers = tmp / "download-headers"
+        headers.mkdir()
         run("git", "clone", "--shared", str(BASE), str(upstream))
+        # Exercise the Homebrew argv shape introduced by deferred filenames,
+        # even when the installed Homebrew predates that upstream change.
+        curl_source = upstream / "Library/Homebrew/utils/curl.rb"
+        curl_download_args = 'args = ["--remote-time", "--output", destination.to_s, *args]'
+        assert curl_source.read_text().count(curl_download_args) == 1
+        curl_source.write_text(curl_source.read_text().replace(
+            curl_download_args,
+            f'args = ["--remote-time", "--dump-header", {json.dumps(str(headers / "last-response"))}, '
+            '"--output", destination.to_s, *args]',
+        ))
         updater = upstream / "Library/Homebrew/utils/auto-update.sh"
         with updater.open("a") as script:
             script.write("\n# Isolated checkout with a different auto-update digest.\n")
-        git(upstream, "add", str(updater))
+        git(upstream, "add", str(updater), str(curl_source))
         git(upstream, "commit", "-m", "Change auto-update digest without changing behavior")
         run("git", "clone", "--shared", str(upstream), str(prefix))
         # Copy installed runtime gems; never let test bootstrap write through a
@@ -156,6 +168,10 @@ end
 
         print(shell("install", "aria2-compat-fixture"), flush=True)
         assert run(str(prefix / "bin/aria2-compat-fixture"), env=env).strip() == "1.0"
+        initial_log = (tmp / "backend.log").read_text()
+        assert "header-dump filled from the validated range probe" in initial_log
+        assert any("backend=aria2c" in line and "/fixture-1.0.tar.gz" in line
+                   for line in initial_log.splitlines()), initial_log
         before = git(prefix, "rev-parse", "HEAD").strip()
         curl_upstream = upstream / "Library/Homebrew/utils/curl.sh"
         curl_upstream.write_text(curl_upstream.read_text() + "\n# isolated upstream update\n")
