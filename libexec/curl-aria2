@@ -515,6 +515,8 @@ args=(
   # Ignore user aria2.conf while retaining the inherited proxy environment.
   --no-conf=true
   --load-cookies=
+  # curl reads ~/.netrc only with -n; aria2 must never authenticate on its behalf
+  --no-netrc=true
   # use the system resolver (what curl uses) instead of aria2c's own c-ares;
   # on networks with split DNS / a transparent proxy, c-ares can fail to
   # resolve hosts that every other tool resolves fine (aria2c exit code 19)
