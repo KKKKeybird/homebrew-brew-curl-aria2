@@ -1,8 +1,8 @@
 class BrewCurlAria2 < Formula
   desc "Route Homebrew downloads through aria2c for multi-connection downloads"
   homepage "https://github.com/KKKKeybird/homebrew-brew-curl-aria2"
-  url "https://github.com/KKKKeybird/homebrew-brew-curl-aria2/releases/download/v0.6.2/brew-curl-aria2-0.6.2.tar.gz"
-  sha256 "87d4e0931b959df6c9067a893caee6dcd802d2422c9642a448cb756f63a49a39"
+  url "https://github.com/KKKKeybird/homebrew-brew-curl-aria2/releases/download/v0.6.3/brew-curl-aria2-0.6.3.tar.gz"
+  sha256 "969261eccc1206e0635439d62d5538177ffd457091e128cb33385d35d4ec5ad6"
   license "MIT"
   head "https://github.com/KKKKeybird/homebrew-brew-curl-aria2.git", branch: "main"
 
