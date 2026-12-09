@@ -90,6 +90,7 @@ assert_aria2 'ordinary Homebrew download should use aria2c'
 grep -q '^--show-console-readout=true$' "$TEST_ARIA2_ARGS" || fail 'default download hides progress'
 grep -q '^--load-cookies=$' "$TEST_ARIA2_ARGS" || fail 'empty cookie jar not forwarded'
 grep -q '^--no-conf=true$' "$TEST_ARIA2_ARGS" || fail 'user aria2.conf not isolated'
+grep -q '^--no-netrc=true$' "$TEST_ARIA2_ARGS" || fail 'user .netrc not isolated'
 
 # Homebrew pipes child output even when its own terminal shows progress.
 # These invocations run without a PTY, reproducing the missing meter.
