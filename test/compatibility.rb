@@ -46,7 +46,8 @@ class CompatibilityTest < Minitest::Test
       env = ENV.to_h.merge("HOMEBREW_REPOSITORY" => prefix, "HOMEBREW_PREFIX" => prefix,
         "HOMEBREW_LIBRARY" => "#{prefix}/Library", "HOMEBREW_CORE_REPOSITORY" => "#{prefix}/Library/Taps/homebrew/homebrew-core",
         "HOMEBREW_CASK_REPOSITORY" => "#{prefix}/Library/Taps/homebrew/homebrew-cask")
-      patched = File.read("#{prefix}/Library/Homebrew/utils/curl.sh").include?("BEGIN brew-curl-aria2 selection")
+      curl_sh = "#{prefix}/Library/Homebrew/utils/curl.sh"
+      patched = File.file?(curl_sh) && File.read(curl_sh).include?("BEGIN brew-curl-aria2 selection")
       case ARGV.first
       when "--repository" then puts prefix
       when "ruby"
@@ -61,8 +62,8 @@ class CompatibilityTest < Minitest::Test
                   "tap"=>ENV["HOMEBREW_AUTO_UPDATE_TAP"],"skip"=>ENV["HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED"],"event"=>"start"}
         File.open("#{prefix}/events", "a") { |f| f.puts JSON.generate(record) }
         if %w[update up update-reset].include?(ARGV.first)
-          text = File.read("#{prefix}/Library/Homebrew/utils/curl.sh")
-          File.write("#{prefix}/Library/Homebrew/utils/curl.sh", text + "\n# upstream addition\n")
+          text = File.file?(curl_sh) ? File.read(curl_sh) : ""
+          File.write(curl_sh, text + "\n# upstream addition\n") if File.file?(curl_sh)
           File.write("#{prefix}/.git/FETCH_HEAD", "updated")
           if ENV["TEST_UPSTREAM_DRIFT"]
             path="#{prefix}/Library/Homebrew/utils/curl.sh"
@@ -173,6 +174,106 @@ class CompatibilityTest < Minitest::Test
     assert_includes File.read(@curl), "new_setup_curl()"
     assert_equal 0, wrap("install", "wget")[2]
     refute events.last["patch"]
+  end
+
+  def test_enable_fails_instead_of_claiming_success_when_patch_is_unsupported
+    File.write(@curl, File.read(@curl).sub("setup_curl()", "new_setup_curl()"))
+    out, err, rc = ctl("enable")
+    refute_equal 0, rc, out + err
+    assert_includes err, "Homebrew compatibility was not enabled"
+    refute_includes File.read(@curl), "BEGIN brew-curl-aria2"
+    refute File.file?(File.join(@config, "brew-curl-aria2.json")), "enable must not record state"
+    assert_equal "OTHER_SETTING=keep\n", File.read(File.join(@config, "brew.env"))
+    refute_includes File.read(File.join(@home, ".zshrc")), "BEGIN brew-curl-aria2"
+  end
+
+  def test_update_runs_homebrew_when_curl_sh_is_missing
+    enable
+    FileUtils.rm_f(@curl)
+    out, err, rc = wrap("update")
+    assert_equal 0, rc, out + err
+    assert events.any? { |e| e["args"].first == "update" }, "brew update must still run"
+    refute_includes err, "No such file"
+  end
+
+  def test_status_and_disable_survive_missing_curl_sh
+    enable
+    FileUtils.rm_f(@curl)
+    out, err, rc = ctl("status")
+    assert_equal 0, rc, out + err
+    assert_includes out, "missing (no curl.sh in this Homebrew"
+    out, err, rc = ctl("disable")
+    assert_equal 0, rc, out + err
+    assert_equal false, JSON.parse(File.read(File.join(@config, "brew-curl-aria2.json")))["enabled"]
+    assert_equal "OTHER_SETTING=keep\n", File.read(File.join(@config, "brew.env"))
+  end
+
+  def legacy_homebrew
+    FileUtils.rm_f(@curl)
+    File.write(File.join(@prefix, "Library/Homebrew/brew.sh"), <<~'BASH')
+setup_curl() {
+  if [[ -n "${HOMEBREW_FORCE_BREWED_CURL}" ]]
+  then
+    HOMEBREW_CURL="${HOMEBREW_PREFIX}/opt/curl/bin/curl"
+  elif [[ -n "${HOMEBREW_CURL_PATH}" ]]
+  then
+    HOMEBREW_CURL="${HOMEBREW_CURL_PATH}"
+  fi
+}
+    BASH
+  end
+
+  def test_legacy_homebrew_uses_environment_only_without_patching
+    legacy_homebrew
+    out, err, rc = ctl("enable")
+    assert_equal 0, rc, out + err
+    assert_includes out, "environment only"
+    state = JSON.parse(File.read(File.join(@config, "brew-curl-aria2.json")))
+    assert_equal "legacy-env", state["mode"]
+    config = File.read(File.join(@config, "brew.env"))
+    assert_includes config, "HOMEBREW_CURL_PATH=#{state['shim']}"
+    assert_equal "# user config\n", File.read(File.join(@home, ".zshrc"))
+
+    out, err, rc = ctl("status")
+    assert_equal 0, rc, out + err
+    assert_includes out, "environment only (Homebrew < 6.0.14)"
+    assert_includes out, "not needed (HOMEBREW_CURL_PATH is selected directly)"
+
+    assert_equal 0, wrap("update")[2]
+    assert events.any? { |event| event["args"].first == "update" }
+    refute File.file?(@curl), "legacy mode must not recreate curl.sh"
+
+    out, err, rc = ctl("repair-homebrew")
+    assert_equal 0, rc, out + err
+    assert_includes out, "no patch is needed"
+
+    assert_equal 0, ctl("disable")[2]
+    assert_equal "OTHER_SETTING=keep\n", File.read(File.join(@config, "brew.env"))
+    assert_equal "# user config\n", File.read(File.join(@home, ".zshrc"))
+  end
+
+  def test_reenabling_on_legacy_homebrew_removes_the_old_wrapper
+    enable
+    assert_includes File.read(File.join(@home, ".zshrc")), "BEGIN brew-curl-aria2 wrapper"
+    legacy_homebrew
+    out, err, rc = ctl("enable")
+    assert_equal 0, rc, out + err
+    state = JSON.parse(File.read(File.join(@config, "brew-curl-aria2.json")))
+    assert_equal "legacy-env", state["mode"]
+    assert_equal [], state["rc_files"]
+    assert_equal "# user config\n", File.read(File.join(@home, ".zshrc"))
+  end
+
+  def test_enable_fails_when_neither_layout_is_supported
+    FileUtils.rm_f(@curl)
+    File.write(File.join(@prefix, "Library/Homebrew/brew.sh"),
+               "setup_curl() {\n  HOMEBREW_CURL=\"/usr/bin/curl\"\n}\n")
+    out, err, rc = ctl("enable")
+    refute_equal 0, rc, out + err
+    assert_includes err, "does not select HOMEBREW_CURL_PATH directly"
+    refute File.file?(File.join(@config, "brew-curl-aria2.json")), "enable must not record state"
+    assert_equal "OTHER_SETTING=keep\n", File.read(File.join(@config, "brew.env"))
+    assert_equal "# user config\n", File.read(File.join(@home, ".zshrc"))
   end
 
   def test_reformatted_update_script_ignores_unrelated_functions
@@ -396,8 +497,12 @@ class CompatibilityTest < Minitest::Test
         args = command == "upgrade" ? [command, "wget"] : [command]
         _, error, code = wrap(*args, exit_variable => "23")
         assert_equal 23, code, error
-        assert_includes error, "running the original Homebrew command"
-        assert_equal [args], events.select { |event| event["event"] == "start" }.map { |event| event["args"] }
+        assert_includes error, "continuing with the unpatched Homebrew"
+        starts = events.select { |event| event["event"] == "start" }.map { |event| event["args"] }
+        # A failed patch must not block the command, nor the auto-update that
+        # Homebrew itself still performs first.
+        assert_equal args, starts.last, error
+        assert starts.all? { |start| start.first == "update" || start == args }, error
         assert_equal conflict, File.read(@curl).delete_suffix("\n# upstream addition\n") if command == "update"
         File.write(@curl, conflict)
       end

@@ -4,7 +4,7 @@
 
 `brew-curl-aria2` 是一个第三方 Homebrew tap。它把符合条件的文件下载交给 aria2c，在服务器支持 Range 请求时，对单个文件使用多个 HTTP 连接。其他 curl 请求仍由 curl 处理。
 
-项目不运行后台服务。对于把 `HOMEBREW_CURL_PATH` 当作建议的新版本 Homebrew，`enable` 会在 `setup_curl()` 加入可撤销的本插件专用补丁，并通过终端包装器协调更新后的重新注入。遇到无法识别的上游源码变化时，会提示并回退普通 curl。
+项目不运行后台服务。对于把 `HOMEBREW_CURL_PATH` 当作建议的新版本 Homebrew，`enable` 会在 `setup_curl()` 加入可撤销的本插件专用补丁，并通过终端包装器协调更新后的重新注入。遇到无法识别的上游源码变化时，会提示并回退普通 curl。对于 6.0.14 之前的 Homebrew，`setup_curl()` 直接读取 `HOMEBREW_CURL_PATH`，不存在 `utils/curl.sh`；此时 `enable` 只写入环境文件，不需要补丁或 shell 包装器。两种布局都无法识别时，`enable` 会失败且不修改任何设置。
 
 ## 安装
 
@@ -20,7 +20,7 @@ Formula 会自动安装 aria2 依赖。单独安装不会改变 Homebrew 的下�
 
 启用后打开新终端，或重新加载 shell 启动文件，再照常运行 `brew upgrade --cask <名称>` 等命令。已缓存的文件不会重新下载。
 
-`enable` 给 zsh 的 `.zshrc`（遵循 `ZDOTDIR`）、bash 的 `.bashrc` 和当前使用的 bash 登录配置添加带标记的加载块。`disable` 只移除本插件的加载块、环境配置及源码补丁，保留其他修改；当前 shell 已加载的函数会在禁用后直接透传。
+对于需要补丁的 Homebrew 版本，`enable` 给 zsh 的 `.zshrc`（遵循 `ZDOTDIR`）、bash 的 `.bashrc` 和当前使用的 bash 登录配置添加带标记的加载块。`disable` 只移除本插件的加载块、环境配置及源码补丁，保留其他修改；当前 shell 已加载的函数会在禁用后直接透传。
 
 终端包装器接管 `install`、`upgrade`、`update/up`、`update-reset`，用仓库级锁串行处理更新、修补和命令运行。需要更新时先撤销自己的补丁，更新后再应用。自动更新先比对已知脚本摘要。摘要变化时，用 shfmt 解析脚本，只比对实际依赖的三个函数与已审核的副本。排版或无关函数变动可以通过校验。相关逻辑变化或解析器不可用时，沿用 Homebrew 原生更新流程，命令结束后尝试恢复补丁，因此该次下载可能使用 curl。显式更新保留退出码；自动更新失败会明确提示，再沿用已有数据继续安装。
 
@@ -28,7 +28,7 @@ Formula 会自动安装 aria2 依赖。单独安装不会改变 Homebrew 的下�
 
 源码补丁从已安装的插件加载 curl 选择逻辑，修改该逻辑无需替换源码补丁。插件会自动迁移已知的旧版内联补丁。遇到手工编辑或标记损坏的补丁时，wrapper 会保留源码并让 Homebrew 继续运行。禁用时仍会清理插件配置，并提示源码里残留的补丁块。
 
-`status` 分别报告启用意图、当前是否观察到 shell 包装器、补丁状态和 Homebrew 实际选择的 curl。选中插件不意味着每个请求都用 aria2；无法保留语义的请求仍透传 curl。
+`status` 分别报告启用意图、当前是否观察到 shell 包装器、检测到的兼容模式、补丁状态和 Homebrew 实际选择的 curl。选中插件不意味着每个请求都用 aria2；无法保留语义的请求仍透传 curl。
 
 ## 请求处理
 

@@ -567,7 +567,7 @@ progress_ruby="${HOMEBREW_RUBY_PATH:-}"
 if [ -z "$progress_ruby" ] || [ ! -x "$progress_ruby" ]; then
   progress_ruby="$(command -v ruby 2>/dev/null || true)"
 fi
-if [[ "$(basename "$out")" =~ ^[0-9a-f]{64}--.+[.]incomplete$ ]] &&
+if [[ "$(basename "$out")" =~ ^[0-9a-f]{64}(--.+)?[.]incomplete$ ]] &&
    { [ "$progress" = 0 ] || [ "${HOMEBREW_DOWNLOAD_CONCURRENCY:-auto}" != 1 ]; } &&
    [ -f "$progress_helper" ] && [ -n "$progress_ruby" ] && [ -x "$progress_ruby" ] &&
    [ ! -e "$out.aria2" ] &&
