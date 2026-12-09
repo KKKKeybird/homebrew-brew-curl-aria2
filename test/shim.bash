@@ -65,7 +65,7 @@ cp "$repo/test/fixtures/homebrew-curl.sh" "$fixture/Library/Homebrew/utils/curl.
 cat >"$fixture/bin/brew" <<'EOF'
 #!/bin/bash
 case "$1" in
-  --repository) printf '%s\n' "$HOMEBREW_PREFIX" ;;
+  --repository|--prefix) printf '%s\n' "${TEST_PREFIX:-$HOMEBREW_PREFIX}" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -73,6 +73,7 @@ chmod +x "$fixture/bin/brew"
 export HOMEBREW_PREFIX="$fixture"
 export XDG_CONFIG_HOME="$fixture/config"
 export PATH="$fixture/bin:$PATH"
+export TEST_PREFIX="$fixture"
 export TEST_CURL_ARGS="$fixture/curl.args"
 export TEST_ARIA2_ARGS="$fixture/aria2.args"
 shim="$repo/libexec/curl-aria2"
@@ -246,13 +247,50 @@ printf 'OTHER_SETTING=1\n' >"$env_file"
 grep -q '^OTHER_SETTING=1$' "$env_file" || fail 'disable removed another setting'
 ! grep -q '^HOMEBREW_CURL_PATH=' "$env_file" || fail 'disable left its curl setting'
 
+# Prefix resolution: the install the script belongs to outranks the environment,
+# a stale HOMEBREW_PREFIX falls through, and --help works without any prefix.
+want="$(cd -P "$fixture" && pwd -P)"
+keg="$fixture/Cellar/brew-curl-aria2/9.9.9/bin/brew-curl-aria2"
+mkdir -p "$(dirname "$keg")"
+cp "$ctl" "$keg"
+chmod +x "$keg"
+[ "$(env -u HOMEBREW_PREFIX "$keg" prefix)" = "$want" ] ||
+  fail 'a keg install should resolve its own Homebrew'
+[ "$(HOMEBREW_PREFIX="$fixture/elsewhere" "$keg" prefix)" = "$want" ] ||
+  fail 'a foreign HOMEBREW_PREFIX must not outrank the install the script belongs to'
+
+cp "$ctl" "$fixture/loose-control"
+[ "$(HOMEBREW_PREFIX="$fixture/missing" "$fixture/loose-control" prefix)" = "$want" ] ||
+  fail 'a stale HOMEBREW_PREFIX should fall through to brew on PATH'
+
+env -u HOMEBREW_PREFIX PATH=/usr/bin:/bin "$fixture/loose-control" --help >/dev/null ||
+  fail 'help must work without a resolvable prefix'
+
+standard=""
+for candidate in /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+  [ -x "$candidate/bin/brew" ] && standard="$candidate" && break
+done
+if [ -z "$standard" ]; then
+  env -u HOMEBREW_PREFIX PATH=/usr/bin:/bin "$fixture/loose-control" prefix >"$fixture/prefix.out" 2>&1 &&
+    fail 'an unresolvable prefix returned success'
+  grep -q 'HOMEBREW_PREFIX' "$fixture/prefix.out" || fail 'the failure should name HOMEBREW_PREFIX'
+  [ ! -e "$fixture/config/homebrew/brew-curl-aria2.json" ] ||
+    grep -q "\"repository\": \"$(cd -P "$fixture" && pwd -P)\"" "$fixture/config/homebrew/brew-curl-aria2.json" ||
+    fail 'an unresolvable prefix must not record state'
+else
+  printf 'note: unresolvable-prefix case skipped (%s exists)\n' "$standard"
+fi
+
 # Legacy state must leave Homebrew's hash-prefix cache namespace, with all
 # bytes preserved. A repeated repair must be harmless.
 export TEST_CACHE="$fixture/cache"
 mkdir -p "$TEST_CACHE/downloads"
 cat >"$fixture/bin/brew" <<'EOF'
 #!/bin/bash
-printf '%s\n' "$TEST_CACHE"
+case "$1" in
+  --prefix) printf '%s\n' "${TEST_PREFIX:-$HOMEBREW_PREFIX}" ;;
+  *) printf '%s\n' "$TEST_CACHE" ;;
+esac
 EOF
 chmod +x "$fixture/bin/brew"
 legacy_name="$(printf '%064d' 0)--file.dmg.incomplete.aria2-work"

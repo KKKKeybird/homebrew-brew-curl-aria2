@@ -21,8 +21,65 @@ message() {
   fi
 }
 
-SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-PREFIX="${HOMEBREW_PREFIX:-$(/opt/homebrew/bin/brew --prefix 2>/dev/null || echo /opt/homebrew)}"
+# Follow the bin symlink Homebrew creates, so a keg install is recognised.
+resolve_self() {
+  local path="$1" target
+  while [ -L "$path" ]; do
+    target="$(readlink "$path")" || return 1
+    case "$target" in
+      /*) path="$target" ;;
+      *) path="$(dirname "$path")/$target" ;;
+    esac
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
+}
+
+SELF="$(resolve_self "$0" 2>/dev/null || printf '%s' "$0")"
+PREFIX=""
+SHIM=""
+
+prefix_has_brew() { [ -n "${1:-}" ] && [ -x "$1/bin/brew" ]; }
+
+# Environment values also have to agree that the directory is their prefix. That
+# rejects a stale HOMEBREW_PREFIX left behind by a Homebrew that moved or went
+# away, and a path that merely happens to exist.
+prefix_agrees() { # $1: candidate prefix
+  local reported
+  prefix_has_brew "$1" || return 1
+  reported="$("$1/bin/brew" --prefix 2>/dev/null)" || return 1
+  [ -n "$reported" ] || return 1
+  # Compare realpaths: /tmp is a symlink to /private/tmp on macOS, and a prefix
+  # may itself be reached through a symlink.
+  [ "$(cd -P "$reported" 2>/dev/null && pwd -P)" = "$(cd -P "$1" && pwd -P)" ]
+}
+
+# A keg install is <prefix>/Cellar/brew-curl-aria2/<version>/bin/brew-curl-aria2.
+# That layout names the Homebrew this script was installed into, so it outranks
+# anything the environment says.
+prefix_from_self() {
+  case "$SELF" in
+    */Cellar/*/*/bin/*) printf '%s\n' "${SELF%%/Cellar/*}" ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_prefix() {
+  local candidate brew_bin
+  candidate="$(prefix_from_self)" && prefix_has_brew "$candidate" && { printf '%s\n' "$candidate"; return 0; }
+  if prefix_agrees "${HOMEBREW_PREFIX:-}"; then printf '%s\n' "$HOMEBREW_PREFIX"; return 0; fi
+  brew_bin="$(command -v brew 2>/dev/null || true)"
+  if [ -n "$brew_bin" ]; then
+    candidate="$("$brew_bin" --prefix 2>/dev/null || true)"
+    prefix_agrees "$candidate" && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  # The environment named a prefix this script cannot use. Guessing a default
+  # now could configure a different Homebrew than the user meant, so stop.
+  [ -z "${HOMEBREW_PREFIX:-}" ] || return 1
+  for candidate in /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    prefix_agrees "$candidate" && { printf '%s\n' "$candidate"; return 0; }
+  done
+  return 1
+}
 
 find_shim() {
   local installed="$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2"
@@ -37,7 +94,19 @@ find_shim() {
   return 1
 }
 
-SHIM="$(find_shim || true)"
+# Resolution stays lazy so --help works where no Homebrew can be found, and a
+# failed lookup never writes anything: the commands below simply do not run.
+require_prefix() {
+  local resolved
+  [ -n "$PREFIX" ] && return 0
+  resolved="$(resolve_prefix)" ||
+    die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
+  # One canonical spelling, so paths built from it compare and match.
+  PREFIX="$(cd -P "$resolved" 2>/dev/null && pwd -P)" ||
+    die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
+  SHIM="$(find_shim || true)"
+  return 0
+}
 
 env_file() {
   if [ -n "${XDG_CONFIG_HOME:-}" ]; then
@@ -76,6 +145,7 @@ current_backend() {
 
 compat() {
   local helper ruby_bin candidate
+  require_prefix || return $?
   helper="$(dirname "$SHIM")/homebrew-compat.rb"
   ruby_bin="${HOMEBREW_RUBY_PATH:-$(command -v ruby 2>/dev/null || true)}"
   if [ -z "$ruby_bin" ] || [ ! -x "$ruby_bin" ]; then
@@ -95,6 +165,7 @@ compat() {
 }
 
 cmd_enable() {
+  require_prefix || return $?
   [ -n "$SHIM" ] || die 'curl-aria2 shim not found. Run brew install brew-curl-aria2.' '找不到 curl-aria2 shim，请先 brew install brew-curl-aria2'
   command -v aria2c >/dev/null 2>&1 || die 'aria2c not found. Run brew install aria2.' '缺少 aria2c，请先 brew install aria2'
 
@@ -144,6 +215,7 @@ cmd_enable() {
 }
 
 cmd_disable() {
+  require_prefix || return $?
   compat disable || return $?
   local f
   f="$(env_file)"
@@ -151,6 +223,7 @@ cmd_disable() {
 }
 
 cmd_status() {
+  require_prefix || return $?
   local f backend
   f="$(env_file)"
   backend="$(current_backend)"
@@ -181,6 +254,7 @@ cmd_status() {
 }
 
 cmd_test() {
+  require_prefix || return $?
   local url="${1:-https://mirrors.ustc.edu.cn/homebrew-bottles/api/formula/jq.json}"
   [ -n "$SHIM" ] || die 'curl-aria2 shim not found.' '找不到 curl-aria2 shim'
 
@@ -240,6 +314,7 @@ cmd_test() {
 }
 
 cmd_repair_cache() {
+  require_prefix || return $?
   local cache downloads root old name target moved=0
   cache="$("$PREFIX/bin/brew" --cache)" || die 'Could not determine the Homebrew cache directory.' '无法确定 Homebrew 缓存目录'
   downloads="$cache/downloads"
@@ -265,6 +340,11 @@ cmd_repair_cache() {
 
 cmd_version() { printf '%s\n' "$VERSION"; }
 
+cmd_prefix() {
+  require_prefix || return $?
+  printf '%s\n' "$PREFIX"
+}
+
 usage() {
   if [ "$CLI_LANGUAGE" = zh ]; then
     cat <<EOF
@@ -277,6 +357,7 @@ brew-curl-aria2 $VERSION - 让 Homebrew 用 aria2c 多线程下载
   brew-curl-aria2 test [URL]    端到端自检（默认用 brew 镜像上的小文件）
   brew-curl-aria2 repair-homebrew 检查并恢复 Homebrew 兼容补丁
   brew-curl-aria2 repair-cache  迁移旧版下载状态，修复缓存目录冲突
+  brew-curl-aria2 prefix        显示解析到的 Homebrew 前缀
   brew-curl-aria2 version
 
 环境变量:
@@ -297,6 +378,7 @@ Usage
   brew-curl-aria2 test [URL]       Run an end-to-end self-test using an optional URL
   brew-curl-aria2 repair-homebrew  Check and restore the Homebrew compatibility patch
   brew-curl-aria2 repair-cache     Migrate legacy download state out of the cache lookup path
+  brew-curl-aria2 prefix           Show the resolved Homebrew prefix
   brew-curl-aria2 version
 
 Environment variables
@@ -317,6 +399,7 @@ case "${1:-}" in
   wrap) shift; compat wrap "$@" ;;
   repair-cache) shift; cmd_repair_cache "$@" ;;
   test) shift; cmd_test "$@" ;;
+  prefix) shift; cmd_prefix "$@" ;;
   version|--version|-v) cmd_version ;;
   ""|-h|--help|help) usage ;;
   *) usage; exit 1 ;;

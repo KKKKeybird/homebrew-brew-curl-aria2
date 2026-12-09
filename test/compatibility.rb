@@ -49,7 +49,7 @@ class CompatibilityTest < Minitest::Test
       curl_sh = "#{prefix}/Library/Homebrew/utils/curl.sh"
       patched = File.file?(curl_sh) && File.read(curl_sh).include?("BEGIN brew-curl-aria2 selection")
       case ARGV.first
-      when "--repository" then puts prefix
+      when "--repository", "--prefix" then puts prefix
       when "ruby"
         if ARGV.last.include?("JSON.generate")
           env["HOMEBREW_AUTO_UPDATE_CHECKED"] = "1" unless ENV["HOMEBREW_NO_AUTO_UPDATE"]
