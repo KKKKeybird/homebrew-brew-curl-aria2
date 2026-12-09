@@ -96,8 +96,32 @@ class HomebrewCompat
     raise PatchConflict, "unrecognized or modified aria2 patch; leaving Homebrew source unchanged"
   end
 
+  def patch_path
+    File.join(repository, "Library/Homebrew/utils/curl.sh")
+  end
+
+  # Homebrew before 6.0.14 has no utils/curl.sh: brew.sh's setup_curl reads
+  # HOMEBREW_CURL_PATH directly, so the environment alone selects the shim.
+  def legacy_layout?
+    return false if File.file?(patch_path)
+
+    path = File.join(repository, "Library/Homebrew/brew.sh")
+    return false unless File.file?(path)
+
+    function = File.read(path)[/^setup_curl\(\)(?: |\n)\{\n.*?^\}\n/m]
+    !function.nil? && function.include?("HOMEBREW_CURL_PATH")
+  end
+
+  def mode
+    @state["mode"] || (File.file?(patch_path) ? "patched" : "legacy-env")
+  end
+
   def patch(remove = false)
-    path = File.join(repository, "Library/Homebrew/utils/curl.sh")
+    path = patch_path
+    # A moved, renamed or checksummed curl.sh means there is nothing of ours to
+    # patch (or unpatch). Treating that as an error would block `brew update`.
+    return :absent unless File.file?(path)
+
     original = File.read(path)
     loader = File.read(File.join(@lib, "curl-loader.sh"))
     installed = selection_block(original, loader)
@@ -178,15 +202,51 @@ class HomebrewCompat
   def enable
     repository
     locked do
-      @state = { "enabled" => true, "brew" => @brew, "repository" => repository,
-                 "shim" => @shim, "control" => @control, "rc_files" => rc_files }
+      previous_rc = @state.fetch("rc_files", [])
+      # Decide the layout before touching state: a Homebrew this plugin cannot
+      # support must not be reported as enabled, and must not leave state,
+      # brew.env or shell rc changes behind.
+      mode = if File.file?(patch_path)
+        begin
+          patch
+        rescue StandardError => e
+          raise "Homebrew compatibility was not enabled: #{e.message}; no settings were changed."
+        end
+        "patched"
+      elsif legacy_layout?
+        "legacy-env"
+      else
+        raise "Homebrew compatibility was not enabled: #{patch_path} does not exist " \
+              "and this Homebrew does not select HOMEBREW_CURL_PATH directly " \
+              "(Homebrew < 6.0.14 or a non-standard layout); no settings were changed."
+      end
+
+      @state = { "enabled" => true, "mode" => mode, "brew" => @brew, "repository" => repository,
+                 "shim" => @shim, "control" => @control, "rc_files" => [] }
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
       configure_marker
-      repair
-      @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
+      if mode == "patched"
+        @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
+      else
+        # Environment-only mode needs no wrapper. Remove one left behind by an
+        # earlier release on the same machine.
+        (previous_rc + rc_files).uniq.each do |path|
+          next unless File.file?(path) && File.read(path).include?(BEGIN_RC)
+
+          begin
+            edit_rc(path, false)
+          rescue StandardError => e
+            warn "brew-curl-aria2: could not clean the shell wrapper from #{path}: #{e.message}"
+          end
+        end
+      end
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
     end
-    puts "Homebrew compatibility enabled. Open a new terminal (or source your shell rc) to load the brew wrapper."
+    if @state["mode"] == "legacy-env"
+      puts "Homebrew compatibility enabled (environment only; #{patch_path} is not used by this Homebrew)."
+    else
+      puts "Homebrew compatibility enabled."
+    end
   end
 
   def disable
@@ -195,12 +255,13 @@ class HomebrewCompat
       next if @state.empty?
 
       @state["enabled"] = false
+      @state.delete("mode")
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
       @state.fetch("rc_files", []).each { |path| edit_rc(path, false) }
       begin
         patch(true)
-      rescue PatchConflict => e
-        warn "brew-curl-aria2: downloader disabled; #{e.message} (#{repository}/Library/Homebrew/utils/curl.sh)."
+      rescue StandardError => e
+        warn "brew-curl-aria2: downloader disabled; #{e.message} (#{patch_path})."
       end
     end
   end
@@ -237,11 +298,19 @@ class HomebrewCompat
   end
 
   def update(env, args)
-    patch(true)
+    if mode == "patched"
+      begin
+        patch(true)
+      rescue StandardError => e
+        # `brew update` rewrites curl.sh; a failed patch must not stop Homebrew
+        # itself from running with its normal curl.
+        warn "brew-curl-aria2: #{e.message}; continuing with the unpatched Homebrew (#{patch_path})."
+      end
+    end
     begin
       run_child(env, @brew, *args)
     ensure
-      repair if enabled?
+      repair if enabled? && mode == "patched"
     end
   end
 
@@ -313,6 +382,9 @@ class HomebrewCompat
 
   def wrap(args)
     return run_child({}, @brew, *args) unless enabled?
+    # Environment-only mode reads the shim directly, so there is no patch to
+    # remove, no auto-update to coordinate and nothing to repair afterwards.
+    return run_child({}, @brew, *args) if mode == "legacy-env"
     index = args.index { |arg| !arg.start_with?("-") }
     command = index && args[index]
     return run_child({}, @brew, *args) unless %w[install upgrade update up update-reset].include?(command)
@@ -353,21 +425,41 @@ class HomebrewCompat
     end
   end
 
+  def mode_description
+    case @state["mode"]
+    when "legacy-env" then "environment only (Homebrew < 6.0.14)"
+    when "patched"
+      File.file?(patch_path) ? "patched (utils/curl.sh)" : "patch missing (curl.sh is gone)"
+    else
+      @state["enabled"] == true ? "unknown (no recorded mode)" : "not enabled"
+    end
+  end
+
   def status
     puts "  Enable intent   : #{@state['enabled'] == true ? 'enabled' : 'disabled'}"
     puts "  Shell wrapper   : #{ENV['BREW_CURL_ARIA2_WRAPPER_LOADED'] == '1' ? 'loaded' : 'not observed in this shell'}"
-    path = File.join(repository, "Library/Homebrew/utils/curl.sh")
-    text = File.read(path)
-    loader = File.read(File.join(@lib, "curl-loader.sh"))
-    patch_status = begin
-      installed = selection_block(text, loader)
-      { nil => "missing/unsupported", loader => "applied" }.fetch(installed, "legacy (run repair-homebrew to migrate)")
-    rescue PatchConflict
-      "unrecognized or modified"
+    puts "  Mode            : #{mode_description}"
+    path = patch_path
+    patch_status = if File.file?(path)
+      loader = File.read(File.join(@lib, "curl-loader.sh"))
+      begin
+        installed = selection_block(File.read(path), loader)
+        { nil => "missing/unsupported", loader => "applied" }.fetch(installed, "legacy (run repair-homebrew to migrate)")
+      rescue PatchConflict
+        "unrecognized or modified"
+      end
+    else
+      legacy_layout? ? "not needed (HOMEBREW_CURL_PATH is selected directly)" :
+        "missing (no curl.sh in this Homebrew; compatibility patch not applied)"
     end
     puts "  Homebrew patch  : #{patch_status}"
-    selected = capture(@brew, "ruby", "-e", 'require "utils/curl"; puts Utils::Curl.curl_path')
-    puts "  Selected curl   : #{selected}"
+    selected = begin
+      capture(@brew, "ruby", "-e", 'require "utils/curl"; puts Utils::Curl.curl_path')
+    rescue StandardError => e
+      warn "brew-curl-aria2: #{e.message}"
+      nil
+    end
+    puts "  Selected curl   : #{selected || 'unknown (Homebrew could not report it)'}"
     puts "  aria2 selected  : #{selected == @shim ? 'yes' : 'no'}"
   end
 
@@ -395,7 +487,15 @@ class HomebrewCompat
     case action
     when "enable" then enable
     when "disable" then disable
-    when "repair-homebrew" then locked { raise "plugin is disabled; run enable first" unless enabled?; return repair ? 0 : 1 }
+    when "repair-homebrew"
+      locked do
+        raise "plugin is disabled; run enable first" unless enabled?
+        if mode == "legacy-env"
+          puts "This Homebrew selects HOMEBREW_CURL_PATH directly; no patch is needed."
+          return 0
+        end
+        return repair ? 0 : 1
+      end
     when "status" then status
     when "wrap" then return wrap(args)
     when "test" then locked { test(args.fetch(0)) }

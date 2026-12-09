@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 `brew-curl-aria2` is a third-party Homebrew tap that routes eligible file downloads through aria2c. It uses multiple HTTP connections for a single file when the server supports range requests. Other curl operations stay with curl.
 
-The project uses a curl-compatible shim and does not run a daemon. On Homebrew versions that treat `HOMEBREW_CURL_PATH` as a suggestion, `enable` adds a reversible, plugin-specific patch to `setup_curl()`. A terminal wrapper coordinates Homebrew updates and reapplies the patch before installation. Unsupported upstream source changes are reported and use ordinary curl.
+The project uses a curl-compatible shim and does not run a daemon. On Homebrew versions that treat `HOMEBREW_CURL_PATH` as a suggestion, `enable` adds a reversible, plugin-specific patch to `setup_curl()`. A terminal wrapper coordinates Homebrew updates and reapplies the patch before installation. Unsupported upstream source changes are reported and use ordinary curl. On Homebrew before 6.0.14, `setup_curl()` reads `HOMEBREW_CURL_PATH` directly and there is no `utils/curl.sh`; `enable` then writes only the environment file, with no patch and no shell wrapper. If neither layout is recognized, `enable` fails without changing anything.
 
 ## Installation
 
@@ -20,7 +20,7 @@ The formula installs aria2 as a dependency. Installation alone does not change H
 
 Open a new terminal after enabling (or reload your shell startup file), then use normal Homebrew commands such as `brew upgrade --cask <name>`. Already cached files do not need another download.
 
-`enable` adds marked loader blocks to zsh's `.zshrc` (under `ZDOTDIR` when set), bash's `.bashrc`, and the active bash login file. `disable` removes these blocks and only this project's source patch and environment entries, preserving unrelated changes. A wrapper already loaded in a disabled shell passes commands through.
+On patched Homebrew versions, `enable` adds marked loader blocks to zsh's `.zshrc` (under `ZDOTDIR` when set), bash's `.bashrc`, and the active bash login file. `disable` removes these blocks and only this project's source patch and environment entries, preserving unrelated changes. A wrapper already loaded in a disabled shell passes commands through.
 
 For terminal `install`, `upgrade`, `update`/`up`, and `update-reset`, the wrapper serializes the update/patch/command lifecycle with a repository lock. It removes its own patch before updating, then reapplies it against the new source. The auto-update adapter checks known upstream digests first. For a new digest, shfmt parses the script so the plugin can compare the three update functions it uses against a reviewed copy. Formatting and unrelated function changes can pass without a plugin release. If the relevant code changes or the parser is unavailable, Homebrew updates normally and the wrapper tries to restore the patch after the command. Downloads during that command may use curl. Explicit update failures retain their exit codes; automatic update failures are reported before continuing with available data.
 
@@ -28,7 +28,7 @@ Direct `/opt/homebrew/bin/brew` calls, GUI calls, other commands and calls with 
 
 The source patch loads the selection logic from the installed plugin, so changes to that logic do not require replacing the patch. The plugin migrates its known legacy inline block automatically. If the patch has been edited or its markers are damaged, the wrapper leaves the block in place and lets Homebrew run. Disabling still removes the plugin’s configuration and reports any block left in the source.
 
-The patch respects `HOMEBREW_FORCE_BREWED_CURL`. `status` reports enable intent, the observed shell wrapper, patch presence and Homebrew's actual selected curl. Selecting the shim does not guarantee every request uses aria2: unsupported semantics still fall back to curl.
+The patch respects `HOMEBREW_FORCE_BREWED_CURL`. `status` reports enable intent, the observed shell wrapper, the detected compatibility mode, patch presence and Homebrew's actual selected curl. Selecting the shim does not guarantee every request uses aria2: unsupported semantics still fall back to curl.
 
 ## Request handling
 

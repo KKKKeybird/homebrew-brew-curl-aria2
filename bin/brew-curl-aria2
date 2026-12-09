@@ -2,6 +2,8 @@
 # brew-curl-aria2 - enable/disable/inspect Homebrew's aria2c download backend.
 #
 # enable manages brew.env, a reversible setup_curl patch and a shell wrapper.
+# Homebrew older than 6.0.14 has no utils/curl.sh: it uses HOMEBREW_CURL_PATH
+# directly, so enable only writes brew.env (no patch, no wrapper) there.
 # Absolute-path brew calls bypass automatic update repair.
 
 set -u
@@ -43,6 +45,18 @@ env_file() {
   else
     printf '%s/.homebrew/brew.env\n' "$HOME"
   fi
+}
+
+state_file() {
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    printf '%s/homebrew/brew-curl-aria2.json\n' "$XDG_CONFIG_HOME"
+  else
+    printf '%s/.homebrew/brew-curl-aria2.json\n' "$HOME"
+  fi
+}
+
+compat_mode() {
+  sed -n 's/.*"mode": *"\([a-z-]*\)".*/\1/p' "$(state_file)" 2>/dev/null | tail -1
 }
 
 die() {
@@ -107,12 +121,26 @@ cmd_enable() {
   cat "$tmp" >"$f"
   rm -f "$tmp"
 
+  # The Homebrew patch is what makes the shim reachable, so do not report
+  # success when it cannot be applied, and leave no half-enabled config behind.
+  if ! compat enable; then
+    tmp="$(mktemp)"
+    grep -v '^HOMEBREW_CURL_PATH=' "$f" >"$tmp" 2>/dev/null || true
+    cat "$tmp" >"$f"
+    rm -f "$tmp"
+    die 'The aria2c download backend was not enabled; no settings were changed.' '未能启用 aria2c 下载后端；未修改任何设置。'
+  fi
+
   message 'Enabled the aria2c download backend.\n' '已启用 aria2c 下载后端。\n'
   message '  Config file: %s\n' '  配置文件: %s\n' "$f"
   message '  curl shim: %s\n' '  curl 替换: %s\n' "$SHIM"
   message '  Connections per server: %s (set BREW_CURL_ARIA2_CONNECTIONS to change)\n' '  并发连接: %s (可用 BREW_CURL_ARIA2_CONNECTIONS 调整)\n' "${BREW_CURL_ARIA2_CONNECTIONS:-8}"
-  compat enable || return $?
-  message '\nVerify with: %s test\n' '\n验证: %s test\n' "$SELF"
+  if [ "$(compat_mode)" = legacy-env ]; then
+    message '\nThis Homebrew selects HOMEBREW_CURL_PATH directly; no shell wrapper or patch is needed.\n' '\n当前 Homebrew 直接读取 HOMEBREW_CURL_PATH，无需 shell 包装器或补丁。\n'
+  else
+    message '\nOpen a new terminal (or source your shell rc) to load the brew wrapper.\n' '\n请打开新终端（或 source 你的 shell rc）以加载 brew 包装器。\n'
+  fi
+  message 'Verify with: %s test\n' '验证: %s test\n' "$SELF"
 }
 
 cmd_disable() {
