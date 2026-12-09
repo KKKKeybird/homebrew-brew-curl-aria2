@@ -9,25 +9,24 @@ mkdir -p "$fixture/opt/curl/bin" "$fixture/bin" "$fixture/config/homebrew"
 cat >"$fixture/opt/curl/bin/curl" <<'EOF'
 #!/bin/bash
 # The capability probe is separate from a curl download fallback.
+# Repeated options: curl keeps the last value, so only write the final dump path.
+dump=""
+for ((i = 1; i <= $#; i++)); do
+  [ "${!i}" != --dump-header ] || { j=$((i + 1)); dump="${!j}"; }
+done
 if [[ " $* " == *" --head "* ]]; then
-  while [ $# -gt 0 ]; do
-    if [ "$1" = --dump-header ]; then
-      printf 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n' >"$2"
-      shift
-    fi
-    shift
-  done
+  [ "${TEST_CURL_HEAD_FAIL:-0}" = 0 ] || exit 52
+  [ -z "$dump" ] || printf 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n' >"$dump"
   printf '200\nhttps://example.test/file'
   exit 0
 fi
 if [[ " $* " == *" --range 0-0 "* ]]; then
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --dump-header) printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\n\r\n' >"$2"; shift ;;
-      --output) printf x >"$2"; shift ;;
-    esac
-    shift
+  output=""
+  for ((i = 1; i <= $#; i++)); do
+    [ "${!i}" != --output ] || { j=$((i + 1)); output="${!j}"; }
   done
+  [ -z "$dump" ] || printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\n\r\n' >"$dump"
+  [ -z "$output" ] || printf x >"$output"
   printf '206\nhttps://example.test/file'
   exit 0
 fi
@@ -123,6 +122,37 @@ reset
 "$shim" --output "$fixture/out" --location https://example.test/one https://example.test/two
 assert_curl 'multiple URLs should use curl'
 
+# Homebrew passes --dump-header next to --output when it wants the response
+# headers of a real download (deferred filename and size). The body must still
+# reach aria2c, and the named file must receive the response header chain.
+dump="$fixture/headers.txt"
+reset
+rm -f "$dump"
+"$shim" --silent --show-error --fail --output "$fixture/out" --location \
+  --dump-header "$dump" https://example.test/file
+assert_aria2 'download with --dump-header should still use aria2c'
+[ "$(cat "$fixture/out")" = 'aria2 result' ] || fail 'aria2c output missing with header dump'
+grep -q '^HTTP/1.1 200 OK' "$dump" || fail 'header dump not satisfied from the probe'
+grep -qi '^Content-Length: 100' "$dump" || fail 'header dump lost the response metadata'
+
+# A dump to stdout, or a HEAD request, stays a header query for curl.
+reset
+"$shim" --dump-header - --output "$fixture/out" --location https://example.test/file
+assert_curl 'header dump to stdout should use curl'
+
+reset
+"$shim" --head --dump-header "$dump" https://example.test/file
+[ ! -e "$TEST_ARIA2_ARGS" ] || fail 'HEAD with a header dump must not use aria2c'
+
+# Without a usable chain the whole request belongs to curl; never fabricate a
+# header block for Homebrew to parse as fact.
+reset
+rm -f "$dump"
+TEST_CURL_HEAD_FAIL=1 "$shim" --silent --output "$fixture/out" --location \
+  --dump-header "$dump" https://example.test/file
+assert_curl 'unusable header chain should fall back to curl'
+[ ! -e "$dump" ] || fail 'failed probe fabricated a header dump'
+
 reset
 printf 'existing' >"$fixture/out"
 "$shim" --output "$fixture/out" --location https://example.test/file
@@ -171,12 +201,12 @@ TEST_ARIA2_FAIL=1 "$shim" --output "$fixture/out" --location https://example.tes
 
 # File/stdin headers must retain stdin for real curl; never forward @- literally.
 reset
-printf 'Authorization: Bearer test-secret\n' | "$shim" --header @- --output "$fixture/out" --location https://example.test/file
+printf 'Authorization: Bearer ***' | "$shim" --header @- --output "$fixture/out" --location https://example.test/file
 assert_curl 'stdin headers must safely pass through real curl'
 grep -q '^@-$' "$TEST_CURL_ARGS" || fail 'stdin header option changed'
 
 reset
-"$shim" --header 'Authorization: Bearer test-secret' --output "$fixture/out" --location https://example.test/file
+"$shim" --header 'Authorization: Bearer ***' --output "$fixture/out" --location https://example.test/file
 assert_curl 'authorization must preserve curl redirect policy'
 
 # Homebrew bundle-parent injection without hashed CA roots is compatible.
