@@ -77,29 +77,16 @@ stable_shim() {
   fi
 }
 
-# True when $1 is a shim this plugin owns on this machine: the one we would
-# install, the same file under another spelling, or any release of this plugin
-# under the resolved prefix - including a keg Homebrew has already deleted.
-owned_shim_path() {
-  local value="${1:-}"
-  [ -n "$value" ] || return 1
-  if [ -n "$SHIM" ]; then
-    [ "$value" = "$SHIM" ] && return 0
-    [ -e "$value" ] && [ -e "$SHIM" ] && [ "$value" -ef "$SHIM" ] && return 0
-  fi
-  case "$value" in
-    "$PREFIX"/opt/brew-curl-aria2/libexec/curl-aria2) return 0 ;;
-    "$PREFIX"/Cellar/brew-curl-aria2/*/libexec/curl-aria2) return 0 ;;
-  esac
-  return 1
-}
-
 # Discovery: the install this script belongs to, then an environment value that
 # proves itself, then the brew on PATH. Platform defaults are only used when the
 # environment said nothing (see require_prefix).
 resolve_prefix() {
   local candidate brew_bin self_prefix
-  self_prefix="$(keg_prefix)" && prefix_agrees "$self_prefix" && { printf '%s\n' "$self_prefix"; return 0; }
+  if self_prefix="$(keg_prefix)"; then
+    prefix_agrees "$self_prefix" || return 1
+    printf '%s\n' "$self_prefix"
+    return 0
+  fi
   if prefix_agrees "${HOMEBREW_PREFIX:-}"; then printf '%s\n' "$HOMEBREW_PREFIX"; return 0; fi
   brew_bin="$(command -v brew 2>/dev/null || true)"
   if [ -n "$brew_bin" ]; then
@@ -116,6 +103,9 @@ require_prefix() {
   [ -n "$PREFIX" ] && return 0
   resolved="$(resolve_prefix)" && PREFIX="$resolved"
   if [ -z "$PREFIX" ]; then
+    if candidate="$(keg_prefix)"; then
+      die 'The Homebrew owning this keg (%s) is not usable; refusing to choose another installation.' '此 keg 所属的 Homebrew（%s）不可用；拒绝选择其他安装。' "$candidate"
+    fi
     # The environment named a prefix this script cannot use. Guessing a default
     # now could configure a Homebrew the user did not mean, so stop.
     if [ -n "${HOMEBREW_PREFIX:-}" ]; then
@@ -138,6 +128,8 @@ require_prefix() {
     die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
   SHIM="$(stable_shim)"
   [ -x "$SHIM" ] || SHIM=""
+  # Child tools must see the selected prefix, not a conflicting inherited one.
+  export HOMEBREW_PREFIX="$PREFIX"
   return 0
 }
 
@@ -202,41 +194,11 @@ cmd_enable() {
   [ -n "$SHIM" ] || die 'curl-aria2 shim not found. Run brew install brew-curl-aria2.' '找不到 curl-aria2 shim，请先 brew install brew-curl-aria2'
   command -v aria2c >/dev/null 2>&1 || die 'aria2c not found. Run brew install aria2.' '缺少 aria2c，请先 brew install aria2'
 
-  local f dir tmp existing
+  local f
   f="$(env_file)"
-  dir="$(dirname "$f")"
-  mkdir -p "$dir" || die 'Could not create %s.' '无法创建 %s' "$dir"
-  [ -e "$f" ] || : >"$f"
-  [ -w "$f" ] || die '%s is not writable.' '%s 不可写' "$f"
-
-  existing="$(grep '^HOMEBREW_CURL_PATH=' "$f" 2>/dev/null || true)"
-  # Our own path may have moved: 0.6.3 and earlier recorded the opt shim, a keg
-  # upgrade moves the Cellar path. Rewrite those instead of refusing, and keep
-  # refusing a genuinely foreign downloader.
-  if [ -n "$existing" ] && ! owned_shim_path "${existing#HOMEBREW_CURL_PATH=}"; then
-    die '%s already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling.' '%s 已设置其他 HOMEBREW_CURL_PATH；请先自行处理该配置' "$f"
-  fi
-  if [ "$existing" = "HOMEBREW_CURL_PATH=$SHIM" ]; then
-    message 'The aria2c download backend is already enabled.\n' '已启用 aria2c 下载后端（配置未变）。\n'
-    compat enable
-    return $?
-  fi
-
-  tmp="$(mktemp)"
-  grep -v '^HOMEBREW_CURL_PATH=' "$f" >"$tmp" 2>/dev/null || true
-  printf 'HOMEBREW_CURL_PATH=%s\n' "$SHIM" >>"$tmp"
-  cat "$tmp" >"$f"
-  rm -f "$tmp"
-
-  # The Homebrew patch is what makes the shim reachable, so do not report
-  # success when it cannot be applied, and leave no half-enabled config behind.
-  if ! compat enable; then
-    tmp="$(mktemp)"
-    grep -v '^HOMEBREW_CURL_PATH=' "$f" >"$tmp" 2>/dev/null || true
-    cat "$tmp" >"$f"
-    rm -f "$tmp"
-    die 'The aria2c download backend was not enabled; no settings were changed.' '未能启用 aria2c 下载后端；未修改任何设置。'
-  fi
+  # The compatibility layer owns validation, configuration writes and rollback
+  # under the same lock. Never modify brew.env before it accepts the instance.
+  compat enable || return $?
 
   message 'Enabled the aria2c download backend.\n' '已启用 aria2c 下载后端。\n'
   message '  Config file: %s\n' '  配置文件: %s\n' "$f"
