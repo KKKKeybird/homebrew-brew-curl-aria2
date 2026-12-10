@@ -8,7 +8,7 @@
 
 set -u
 
-VERSION="0.6.3"
+VERSION="0.6.4"
 CLI_LANGUAGE="${HOMEBREW_BREW_CURL_ARIA2_LANG:-en}"
 
 # Format strings are fixed by the callers, in both languages.
