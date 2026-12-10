@@ -105,12 +105,12 @@ try:
             (prefix / "opt/curl").symlink_to(PREFIX / "opt/curl", target_is_directory=True)
         aria2 = shutil.which("aria2c") or str(PREFIX / "bin/aria2c")
         (prefix / "bin/aria2c").symlink_to(aria2)
-        home, config, cache = tmp / "home", tmp / "config", tmp / "cache"
-        for path in (home, config, cache):
+        home, config, cache, build = (tmp / name for name in ("home", "config", "cache", "build"))
+        for path in (home, config, cache, build):
             path.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HOMEBREW_", "BREW_CURL_ARIA2_"))}
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), XDG_CACHE_HOME=str(cache),
-                   HOMEBREW_PREFIX=str(prefix), HOMEBREW_CACHE=str(cache),
+                   HOMEBREW_PREFIX=str(prefix), HOMEBREW_CACHE=str(cache), HOMEBREW_TEMP=str(build),
                    HOMEBREW_BREW_GIT_REMOTE=str(upstream), HOMEBREW_CORE_GIT_REMOTE=str(core_upstream),
                    HOMEBREW_NO_INSTALL_FROM_API="1", HOMEBREW_NO_ANALYTICS="1", HOMEBREW_DEVELOPER="1",
                    HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_AUTO_UPDATE="1",
@@ -159,7 +159,8 @@ end
         stash_before = git(prefix, "stash", "list")
         run(ctl, "enable", env=env)
         run(ctl, "enable", env=env)
-        assert "aria2 selected  : yes" in run(ctl, "status", env=env)
+        status = run(ctl, "status", env=env)
+        assert "aria2 selected  : yes" in status, status
 
         def shell(*args, environment=None):
             # Exercise the installed loader and user-facing brew function.

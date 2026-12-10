@@ -20,6 +20,7 @@ class HomebrewCompat
   ANCHOR = '  HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"' + "\n"
 
   class PatchConflict < StandardError; end
+  class ForeignInstance < StandardError; end
 
   SETUP_CURL_HEADER = /^setup_curl\(\)(?: |\n)\{\n/
   LEGACY_SELECTION_DIGESTS = %w[
@@ -30,11 +31,11 @@ class HomebrewCompat
     @prefix, @shim = File.expand_path(prefix), File.expand_path(shim)
     @lib = File.dirname(File.expand_path(__FILE__))
     @control = File.expand_path("../bin/brew-curl-aria2", @lib)
-    @config = File.join(ENV["XDG_CONFIG_HOME"] || Dir.home, "homebrew")
-    @config = File.join(Dir.home, ".homebrew") unless ENV["XDG_CONFIG_HOME"]
+    config_home = [ENV["XDG_CONFIG_HOME"], ENV["HOMEBREW_XDG_CONFIG_HOME"]].find { |path| path && !path.empty? }
+    @config = config_home ? File.join(config_home, "homebrew") : File.join(Dir.home, ".homebrew")
     @state_path = File.join(@config, "brew-curl-aria2.json")
     @env_path = File.join(@config, "brew.env")
-    @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
+    @state = {}
     # Never let persisted metadata select the executable or repository.
     @brew = File.join(@prefix, "bin/brew")
     @repo = nil
@@ -70,64 +71,101 @@ class HomebrewCompat
     repo = @state["repository"]
     return false unless brew.is_a?(String) && repo.is_a?(String)
 
-    File.realpath(brew) == File.realpath(@brew) &&
-      File.realpath(repo) == repository
+    same_brew?(brew) && File.realpath(repo) == repository
   rescue StandardError
+    false
+  end
+
+  def same_brew?(path)
+    # Two prefixes can link to the same executable. Compare the containing
+    # directory before following the final bin/brew link.
+    File.basename(path) == "brew" &&
+      File.realpath(File.dirname(path)) == File.realpath(File.dirname(@brew)) &&
+      same_file?(path, @brew)
+  rescue SystemCallError
     false
   end
 
   def validate_instance!
     return if instance_owned?
 
-    raise "the state file #{@state_path} records brew #{@state['brew'].inspect} and repository " \
+    raise ForeignInstance, "the state file #{@state_path} records brew #{@state['brew'].inspect} and repository " \
           "#{@state['repository'].inspect}, but this command resolved #{resolved_prefix}; " \
           "refusing to change that installation. Run the recorded installation's own " \
           "brew-curl-aria2 disable, or inspect and remove stale state only if it is gone."
   end
 
-  # HOMEBREW_CURL_PATH is ours when it names this plugin's shim, a shim recorded
-  # earlier, or any release of the plugin under the resolved prefix. A keg
-  # upgrade moves the Cellar path, so exact string comparison cannot decide.
   def owned_download_path?(value)
     return false if value.nil? || value.empty?
+    return true if value == @shim || same_file?(value, @shim)
 
-    return true if !@shim.to_s.empty? && value == @shim
-    return true if @state["shim"] && value == @state["shim"]
-    return true if same_file?(value, @shim)
+    # Legacy state is metadata, not permission to remove any downloader it
+    # happens to name. Accept versioned paths only in this installation.
+    location = canonical_location(File.expand_path(value))
+    [resolved_prefix, repository].any? do |root|
+      cellar = canonical_location(File.join(root, "Cellar"))
+      location.match?(%r{\A#{Regexp.escape(cellar)}/brew-curl-aria2/[^/]+/libexec/curl-aria2\z})
+    end
+  end
 
-    prefix = Regexp.escape(resolved_prefix)
-    value.match?(%r{\A#{prefix}/(?:opt/brew-curl-aria2/libexec/curl-aria2|Cellar/brew-curl-aria2/[^/]+/libexec/curl-aria2)\z})
+  def canonical_location(path)
+    File.realpath(path).b
+  rescue Errno::ENOENT
+    File.join(canonical_location(File.dirname(path)), File.basename(path)).b
   end
 
   def repository
-    @repo ||= capture(@brew, "--repository")
-    raise "invalid Homebrew repository" unless File.directory?(File.join(@repo, "Library/Homebrew"))
-    @repo = File.realpath(@repo)
+    @repo ||= begin
+      path = capture(@brew, "--repository")
+      unless File.directory?(File.join(path, "Library/Homebrew")) && same_file?(@brew, File.join(path, "bin/brew"))
+        raise "invalid Homebrew repository for #{@brew}: #{path.inspect}"
+      end
+      File.realpath(path)
+    end
   end
 
-  def with_lock(path)
-    raise "unsafe lock path: #{path}" if File.symlink?(path)
-    File.open(path, File::RDWR | File::CREAT | File::NOFOLLOW, 0600) do |lock|
-      lock.flock(File::LOCK_EX)
+  def load_state
+    File.open(@state_path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |state|
+      raise "invalid state file: #{@state_path}" unless state.stat.file?
+
+      value = JSON.parse(state.read)
+      raise "invalid state file: #{@state_path}" unless value.is_a?(Hash)
+
+      value
+    end
+  rescue Errno::ENOENT
+    {}
+  end
+
+  def with_lock(path, flags)
+    File.open(path, flags | File::NOFOLLOW | File::NONBLOCK, 0600) do |lock|
+      expected_type = flags == File::RDONLY ? lock.stat.directory? : lock.stat.file?
+      raise "unsafe lock path: #{path}" unless expected_type && lock.flock(File::LOCK_EX)
+
       yield
     end
   end
 
-  def locked
-    # The state and brew.env are shared between prefixes. Take their lock
-    # before the repository lock, then reload and validate under both locks.
+  def with_directory_locks(directories, &block)
+    return yield if directories.empty?
+
+    with_lock(directories.first, File::RDONLY) do
+      with_directory_locks(directories.drop(1), &block)
+    end
+  end
+
+  def locked(shell_config: false)
     FileUtils.mkdir_p(@config, :mode => 0700)
-    with_lock(File.join(@config, "brew-curl-aria2.lock")) do
-      @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
+    with_lock(File.join(@config, "brew-curl-aria2.lock"), File::RDWR | File::CREAT) do
       @repo = nil
-      validate_instance!
-      base = ENV["XDG_CACHE_HOME"] || File.join(Dir.home, "Library/Caches")
-      dir = File.join(base, "brew-curl-aria2")
-      FileUtils.mkdir_p(dir, :mode => 0700)
-      path = File.join(dir, Digest::SHA256.hexdigest(repository) + ".lock")
-      with_lock(path) do
-        @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
-        @repo = nil
+      directories = [repository]
+      if shell_config
+        directories.concat(rc_files.map { |path| File.dirname(path) }.select { |path| File.directory?(path) })
+      end
+      # Lock the repository itself so callers with different XDG cache paths
+      # cannot acquire different locks for the same patch.
+      with_directory_locks(directories.map { |path| File.realpath(path) }.uniq.sort) do
+        @state = load_state
         validate_instance!
         yield
       end
@@ -140,15 +178,19 @@ class HomebrewCompat
     @journal = []
     begin
       yield
-    rescue StandardError
+    rescue StandardError, SignalException
       journal, @journal = @journal, nil
-      journal.reverse_each do |path, before, mode, after|
+      journal.reverse_each do |path, before, after|
         begin
-          unless !File.symlink?(path) && File.file?(path) && File.binread(path) == after
+          unless file_snapshot(path) == after
             warn "brew-curl-aria2: rollback skipped externally changed file #{path}"
             next
           end
-          before.nil? ? File.unlink(path) : atomic_write(path, before, mode)
+          if before
+            atomic_write(path, *before, expected: after)
+          else
+            File.unlink(path)
+          end
         rescue StandardError => e
           warn "brew-curl-aria2: rollback failed for #{path}: #{e.message}"
         end
@@ -159,17 +201,32 @@ class HomebrewCompat
     end
   end
 
-  def atomic_write(path, text, mode = nil)
-    raise "refusing symlink: #{path}" if File.symlink?(path)
+  def file_snapshot(path)
+    File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+      raise "not a regular file: #{path}" unless file.stat.file?
+
+      [file.binmode.read, file.stat.mode & 07777]
+    end
+  rescue Errno::ENOENT
+    nil
+  end
+
+  def atomic_write(path, text, mode = nil, expected: file_snapshot(path))
     FileUtils.mkdir_p(File.dirname(path), :mode => 0700)
-    permissions = mode || (File.exist?(path) ? File.stat(path).mode & 0777 : 0600)
-    before = File.binread(path) if @journal && File.exist?(path)
-    before_mode = File.stat(path).mode & 0777 if @journal && File.exist?(path)
+    permissions = mode || (expected && expected.last) || 0600
     Tempfile.create([".aria2-", ".tmp"], File.dirname(path)) do |tmp|
-      tmp.write(text); tmp.flush; tmp.fsync; tmp.chmod(permissions)
+      tmp.binmode
+      tmp.write(text)
+      tmp.flush
+      tmp.chmod(permissions)
+      tmp.fsync
       yield tmp.path if block_given?
-      File.rename(tmp.path, path)
-      @journal << [path, before, before_mode, text.b] if @journal
+      Thread.handle_interrupt(SignalException => :never) do
+        raise "file changed during write: #{path}" unless file_snapshot(path) == expected
+
+        File.rename(tmp.path, path)
+        @journal << [path, expected, [text.b, permissions]] if @journal
+      end
     end
   end
 
@@ -216,7 +273,8 @@ class HomebrewCompat
     # patch (or unpatch). Treating that as an error would block `brew update`.
     return :absent unless File.file?(path)
 
-    original = File.read(path)
+    snapshot = file_snapshot(path)
+    original = snapshot.first
     loader = File.read(File.join(@lib, "curl-loader.sh"))
     installed = selection_block(original, loader)
     return :applied if installed == loader && !remove
@@ -232,9 +290,8 @@ class HomebrewCompat
         function.include?('HOMEBREW_CURL_VERSION_PATH="${HOMEBREW_CURL}"')
       modified = clean.sub(ANCHOR, loader + ANCHOR)
     end
-    atomic_write(path, modified) do |temporary|
+    atomic_write(path, modified, expected: snapshot) do |temporary|
       raise "patched curl.sh failed syntax check" unless system("/bin/bash", "-n", temporary)
-      raise "Homebrew changed during patching" unless File.read(path) == original
     end
     remove ? :removed : :applied
   end
@@ -250,62 +307,88 @@ class HomebrewCompat
   def rc_files
     zdir = ENV["ZDOTDIR"] || Dir.home
     bash_login = %w[.bash_profile .bash_login .profile].map { |name| File.join(Dir.home, name) }.find { |p| File.file?(p) }
-    [File.join(zdir, ".zshrc"), File.join(Dir.home, ".bashrc"), bash_login || File.join(Dir.home, ".bash_profile")].uniq
+    paths = [File.join(zdir, ".zshrc"), File.join(Dir.home, ".bashrc"), bash_login || File.join(Dir.home, ".bash_profile")]
+    paths.map { |path| File.symlink?(path) ? File.realpath(path) : path }.uniq
   end
 
   def edit_rc(path, add)
-    path = File.realpath(path) if File.symlink?(path)
-    text = File.exist?(path) ? File.read(path) : ""
+    snapshot = file_snapshot(path)
+    text = snapshot ? snapshot.first : "".b
     if text.include?(BEGIN_RC) || text.include?(END_RC)
-      raise "invalid managed block in #{path}" unless text.scan(BEGIN_RC).size == 1 && text.scan(END_RC).size == 1
-      text = text.sub(/#{Regexp.escape(BEGIN_RC)}.*?#{Regexp.escape(END_RC)}/m, "")
+      block = text[/^#{Regexp.escape(BEGIN_RC)}.*?^#{Regexp.escape(END_RC)}/mn]
+      raise "invalid managed block in #{path}" unless block && text.scan(BEGIN_RC).size == 1 && text.scan(END_RC).size == 1
+
+      line = block.lines[1].to_s
+      brew = Shellwords.split(line.delete_prefix("export BREW_CURL_ARIA2_REAL_BREW="))
+      unless line.start_with?("export BREW_CURL_ARIA2_REAL_BREW=") && brew.size == 1 && same_brew?(brew.first)
+        raise ForeignInstance, "the shell wrapper in #{path} belongs to another Homebrew"
+      end
+      text = text.sub(block, "")
+    elsif !add
+      return
     end
     if add
       text += "\n" unless text.empty? || text.end_with?("\n")
       text += BEGIN_RC
-      text += "export BREW_CURL_ARIA2_REAL_BREW=#{Shellwords.escape(@brew)}\n"
-      text += "export BREW_CURL_ARIA2_CONTROL=#{Shellwords.escape(@control)}\n"
-      text += ". #{Shellwords.escape(File.join(@lib, 'brew-wrapper.sh'))}\n"
+      text += "export BREW_CURL_ARIA2_REAL_BREW=#{Shellwords.escape(@brew)}\n".b
+      text += "export BREW_CURL_ARIA2_CONTROL=#{Shellwords.escape(@control)}\n".b
+      text += ". #{Shellwords.escape(File.join(@lib, 'brew-wrapper.sh'))}\n".b
       text += END_RC
     end
-    atomic_write(path, text, File.exist?(path) ? nil : 0644)
+    atomic_write(path, text, snapshot ? nil : 0644, expected: snapshot)
     path
   end
 
-  def download_config
-    raise "refusing symlink: #{@env_path}" if File.symlink?(@env_path)
-    raise "shim path cannot contain a newline" if @shim.include?("\n")
+  def config_conflict
+    if ENV["HOMEBREW_BREW_CURL_ARIA2_LANG"] == "zh"
+      "#{@env_path} 已设置其他 HOMEBREW_CURL_PATH；请先自行处理该配置"
+    else
+      "#{@env_path} already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling."
+    end
+  end
 
-    original = File.file?(@env_path) ? File.read(@env_path) : ""
+  def writable_config!
+    return if File.writable?(@env_path)
+
+    raise(ENV["HOMEBREW_BREW_CURL_ARIA2_LANG"] == "zh" ? "#{@env_path} 不可写" : "#{@env_path} is not writable.")
+  end
+
+  def download_config(snapshot)
+    raise "shim path cannot contain a newline" if @shim.include?("\n")
+    writable_config! if snapshot
+    original = snapshot ? snapshot.first : "".b
     original.lines.each do |line|
-      next unless line.start_with?("HOMEBREW_CURL_PATH=")
-      unless owned_download_path?(line.chomp.split("=", 2)[1])
-        raise "#{@env_path} already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling."
-      end
+      next unless line.start_with?("HOMEBREW_CURL_PATH=", "HOMEBREW_BREW_CURL_ARIA2_SHIM=")
+
+      raise config_conflict unless owned_download_path?(line.chomp.split("=", 2)[1])
     end
     text = original.lines.reject do |line|
       line.start_with?("HOMEBREW_CURL_PATH=", "HOMEBREW_BREW_CURL_ARIA2_SHIM=")
     end.join
     text += "\n" unless text.empty? || text.end_with?("\n")
-    text + "HOMEBREW_CURL_PATH=#{@shim}\nHOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n"
+    text + "HOMEBREW_CURL_PATH=#{@shim}\nHOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n".b
   end
 
   def clear_download_config
-    return unless File.file?(@env_path)
+    snapshot = file_snapshot(@env_path)
+    return unless snapshot
 
-    original = File.read(@env_path)
+    original = snapshot.first
     remaining = original.lines.reject do |line|
-      line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") ||
-        (line.start_with?("HOMEBREW_CURL_PATH=") && owned_download_path?(line.chomp.split("=", 2)[1]))
+      line.start_with?("HOMEBREW_CURL_PATH=", "HOMEBREW_BREW_CURL_ARIA2_SHIM=") &&
+        owned_download_path?(line.chomp.split("=", 2)[1])
     end.join
-    atomic_write(@env_path, remaining) unless original == remaining
+    return if original == remaining
+
+    writable_config!
+    atomic_write(@env_path, remaining, expected: snapshot)
   end
 
   def enable
-    locked do
+    locked(shell_config: true) do
       enable_transaction do
-        config = download_config
-        previous_rc = @state.fetch("rc_files", [])
+        env_snapshot = file_snapshot(@env_path)
+        config = download_config(env_snapshot)
         # Decide the layout before touching state: a Homebrew this plugin cannot
         # support must not be reported as enabled, and must not leave state,
         # brew.env or shell rc changes behind.
@@ -326,22 +409,13 @@ class HomebrewCompat
 
         @state = { "enabled" => true, "mode" => mode, "brew" => @brew, "repository" => repository,
                    "shim" => @shim, "control" => @control, "rc_files" => [] }
-        atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
-        atomic_write(@env_path, config)
+        atomic_write(@env_path, config, expected: env_snapshot)
         if mode == "patched"
           @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
         else
           # Environment-only mode needs no wrapper. Remove one left behind by an
-          # earlier release on the same machine.
-          (previous_rc + rc_files).uniq.each do |path|
-            next unless File.file?(path) && File.read(path).include?(BEGIN_RC)
-
-            begin
-              edit_rc(path, false)
-            rescue StandardError => e
-              warn "brew-curl-aria2: could not clean the shell wrapper from #{path}: #{e.message}"
-            end
-          end
+          # earlier release for this installation.
+          rc_files.each { |path| edit_rc(path, false) }
         end
         atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
       end
@@ -354,14 +428,18 @@ class HomebrewCompat
   end
 
   def disable
-    locked do
+    locked(shell_config: true) do
       clear_download_config
       next if @state.empty?
 
       @state["enabled"] = false
       @state.delete("mode")
       atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
-      @state.fetch("rc_files", []).each { |path| edit_rc(path, false) }
+      rc_files.each do |path|
+        edit_rc(path, false)
+      rescue ForeignInstance => e
+        warn "brew-curl-aria2: #{e.message}; leaving it in place."
+      end
       begin
         patch(true)
       rescue StandardError => e
@@ -371,9 +449,12 @@ class HomebrewCompat
   end
 
   def enabled?
-    return false unless @state["enabled"] == true && File.file?(@env_path)
+    return false unless @state["enabled"] == true
 
-    File.read(@env_path).lines.any? do |line|
+    snapshot = file_snapshot(@env_path)
+    return false unless snapshot
+
+    snapshot.first.lines.any? do |line|
       line.start_with?("HOMEBREW_CURL_PATH=") && owned_download_path?(line.chomp.split("=", 2)[1])
     end
   end
@@ -489,6 +570,11 @@ class HomebrewCompat
 
   def wrap(args)
     locked { wrap_locked(args) }
+  rescue ForeignInstance => e
+    raise unless ENV["BREW_CURL_ARIA2_WRAPPER_CALL"] == "1"
+
+    warn "brew-curl-aria2: #{e.message}"
+    run_child({}, @brew, *args)
   end
 
   def wrap_locked(args)
@@ -544,6 +630,7 @@ class HomebrewCompat
   end
 
   def status
+    @state = load_state
     puts "  Enable intent   : #{@state['enabled'] == true ? 'enabled' : 'disabled'}"
     validate_instance!
     puts "  Shell wrapper   : #{ENV['BREW_CURL_ARIA2_WRAPPER_LOADED'] == '1' ? 'loaded' : 'not observed in this shell'}"

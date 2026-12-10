@@ -16,7 +16,7 @@ brew-curl-aria2 test
 brew-curl-aria2 status
 ```
 
-Formula 会自动安装 aria2 依赖。单独安装不会改变 Homebrew 的下载行为；`enable` 会把包装脚本路径写入 Homebrew 用户环境文件。设置了 `XDG_CONFIG_HOME` 时，文件位于 `$XDG_CONFIG_HOME/homebrew/brew.env`，否则位于 `~/.homebrew/brew.env`。
+Formula 会自动安装 aria2 依赖。单独安装不会改变 Homebrew 的下载行为；`enable` 会把包装脚本路径写入 Homebrew 用户环境文件。配置文件按顺序使用 `$XDG_CONFIG_HOME/homebrew/brew.env`、`$HOMEBREW_XDG_CONFIG_HOME/homebrew/brew.env` 或 `~/.homebrew/brew.env`，取第一个已设置的配置目录。
 
 启用后打开新终端，或重新加载 shell 启动文件，再照常运行 `brew upgrade --cask <名称>` 等命令。已缓存的文件不会重新下载。
 
@@ -55,7 +55,7 @@ HOMEBREW_BREW_CURL_ARIA2_CHUNK=1M
 ```
 
 Homebrew 下载时会禁用 aria2c 的配置文件，也不读取 `~/.netrc`（curl 只有在 `-n` 时才会读取它）。凭据必须来自 curl 实际构造的请求。
-Homebrew 下载时会禁用 aria2c 的配置文件。`$XDG_CONFIG_HOME/aria2/aria2.conf` 和 `~/.aria2/aria2.conf` 里的代理和 TLS 设置不会应用。如需让 Homebrew 使用代理，请在启动 Brew 的 shell 中导出以下小写变量，或将它们写入 Homebrew 的用户环境文件（`$XDG_CONFIG_HOME/homebrew/brew.env`，未设置 `XDG_CONFIG_HOME` 时为 `~/.homebrew/brew.env`）。
+Homebrew 下载时会禁用 aria2c 的配置文件。`$XDG_CONFIG_HOME/aria2/aria2.conf` 和 `~/.aria2/aria2.conf` 里的代理和 TLS 设置不会应用。如需让 Homebrew 使用代理，请在启动 Brew 的 shell 中导出以下小写变量，或将它们写入 Homebrew 的用户环境文件（路径见上文）。
 
 ```sh
 http_proxy=http://proxy.example:8080
@@ -66,7 +66,7 @@ no_proxy=localhost,127.0.0.1,.internal
 
 排障时可设 `HOMEBREW_BREW_CURL_ARIA2_DEBUG=1`，把分流决策写入 stderr；或设置 `HOMEBREW_BREW_CURL_ARIA2_LOG=/path/to/log`，追加到日志文件。`HOMEBREW_BREW_CURL_ARIA2_PROGRESS=1` 会强制启用 aria2c 进度输出，设为 `0` 可关闭。回车刷新的状态会转为以换行结尾的记录，确保 Homebrew 在下载过程中实时显示；进度条请求会刷新同一行。默认显示下载大小、百分比、连接数、速度和剩余时间，即使 Homebrew 通过管道读取输出也会显示；`--silent` 和 `--no-progress-meter` 会隐藏进度。直接调用包装脚本时，也接受不带 `HOMEBREW_` 前缀的变量名。
 
-CLI 不会猜测 Homebrew 前缀：优先使用脚本自身所在的安装（`<prefix>/Cellar/` 下的 keg 路径），其次是用 `brew --prefix` 校验通过的 `HOMEBREW_PREFIX`，再次是 `PATH` 上的 `brew`，最后才是各平台默认路径。若以上都无法通过校验，它会提示设置 `HOMEBREW_PREFIX` 并停止，因此不会配置到你并未使用的 Homebrew。`brew-curl-aria2 prefix` 会打印解析结果。写入 `brew.env`、状态文件和 shell 包装器的路径一律使用 `<prefix>/opt/brew-curl-aria2` 链接，升级删除旧 keg 后仍然有效；若状态文件记录的是另一个 Homebrew，需要写入的命令会拒绝执行，而不会改写它。
+用 `brew-curl-aria2 prefix` 查看 CLI 选中的 Homebrew。已安装的 CLI 使用其 keg 所属 Cellar 对应的 Homebrew，如果该实例不可用就停止。源码目录依次尝试经校验的 `HOMEBREW_PREFIX`、`PATH` 上的 `brew` 和平台默认路径。多个默认路径同时有效时会停止。已安装版本通过 `<prefix>/opt/brew-curl-aria2` 保存路径，清理旧 keg 后仍可使用 shim 和 shell 包装器。如果保存的配置属于另一套 Homebrew，管理命令会停止，已加载的 shell 包装器会把命令交给它绑定的 Homebrew。
 
 如果已有其他 `HOMEBREW_CURL_PATH`，`enable` 不会覆盖；`disable` 只删除本项目写入的值。如果设置了 `HOMEBREW_FORCE_BREWED_CURL`，Homebrew 会优先使用 brewed curl。
 

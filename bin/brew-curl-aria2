@@ -11,6 +11,8 @@ set -u
 VERSION="0.6.3"
 CLI_LANGUAGE="${HOMEBREW_BREW_CURL_ARIA2_LANG:-en}"
 
+# Format strings are fixed by the callers, in both languages.
+# shellcheck disable=SC2059
 message() {
   local english="$1" chinese="$2"
   shift 2
@@ -56,13 +58,39 @@ prefix_agrees() { # $1: candidate prefix
   [ "$(cd -P "$reported" 2>/dev/null && pwd -P)" = "$(cd -P "$1" && pwd -P)" ]
 }
 
-# A keg install is <prefix>/Cellar/<name>/<version>/bin/<file>; Homebrew keeps a
-# version-independent <prefix>/opt/<name> link beside it.
+# Detect the package independently of the Cellar directory's name and
+# whether its path passed through a symlink.
+is_keg() {
+  local keg="${SELF%/bin/brew-curl-aria2}"
+  [ "$keg" != "$SELF" ] && [ "$(basename "${keg%/*}")" = brew-curl-aria2 ]
+}
+
 keg_prefix() {
-  case "$SELF" in
-    */Cellar/*/*/bin/*) printf '%s\n' "${SELF%%/Cellar/*}" ;;
-    *) return 1 ;;
+  local candidate cellar entry expected path_brew
+  cellar="${SELF%/bin/brew-curl-aria2}"
+  cellar="${cellar%/*/*}"
+  entry="$(cd -L "$(dirname "$0")" 2>/dev/null && pwd -L)" || return 1
+  case "$entry" in
+    */opt/brew-curl-aria2/bin) entry="${entry%/opt/brew-curl-aria2/bin}" ;;
+    */bin) entry="${entry%/bin}" ;;
+    *) entry="" ;;
   esac
+  path_brew="$(command -v brew 2>/dev/null || true)"
+  for candidate in "${BREW_CURL_ARIA2_WRAPPER_PREFIX:-}" "$entry" "${cellar%/Cellar}"                    "${HOMEBREW_PREFIX:-}" "${path_brew%/bin/brew}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    prefix_agrees "$candidate" || continue
+    # The direct prefix/Cellar layout needs no further discovery. With a
+    # separate repository or linked Cellar, verify the keg's actual location.
+    if [ "$candidate/Cellar" -ef "$cellar" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    expected="$("$candidate/bin/brew" --cellar 2>/dev/null)" || continue
+    if [ -n "$expected" ] && [ "$expected" -ef "$cellar" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # The shim path we are allowed to persist in brew.env, the state file and the
@@ -70,7 +98,7 @@ keg_prefix() {
 # deletes the old keg cannot strand a recorded path. A source checkout has no
 # opt link, and its own libexec directory is already version-independent.
 stable_shim() {
-  if keg_prefix >/dev/null 2>&1; then
+  if is_keg; then
     printf '%s\n' "$PREFIX/opt/brew-curl-aria2/libexec/curl-aria2"
   else
     printf '%s\n' "$(cd -P "$(dirname "$SELF")/.." 2>/dev/null && pwd)/libexec/curl-aria2"
@@ -81,10 +109,14 @@ stable_shim() {
 # proves itself, then the brew on PATH. Platform defaults are only used when the
 # environment said nothing (see require_prefix).
 resolve_prefix() {
-  local candidate brew_bin self_prefix
-  if self_prefix="$(keg_prefix)"; then
-    prefix_agrees "$self_prefix" || return 1
-    printf '%s\n' "$self_prefix"
+  local candidate brew_bin
+  if is_keg; then
+    keg_prefix
+    return $?
+  fi
+  if [ -n "${BREW_CURL_ARIA2_WRAPPER_PREFIX:-}" ]; then
+    prefix_agrees "$BREW_CURL_ARIA2_WRAPPER_PREFIX" || return 1
+    printf '%s\n' "$BREW_CURL_ARIA2_WRAPPER_PREFIX"
     return 0
   fi
   if prefix_agrees "${HOMEBREW_PREFIX:-}"; then printf '%s\n' "$HOMEBREW_PREFIX"; return 0; fi
@@ -103,8 +135,11 @@ require_prefix() {
   [ -n "$PREFIX" ] && return 0
   resolved="$(resolve_prefix)" && PREFIX="$resolved"
   if [ -z "$PREFIX" ]; then
-    if candidate="$(keg_prefix)"; then
-      die 'The Homebrew owning this keg (%s) is not usable; refusing to choose another installation.' '此 keg 所属的 Homebrew（%s）不可用；拒绝选择其他安装。' "$candidate"
+    if is_keg; then
+      die 'The Homebrew owning this keg (%s) is not usable; refusing to choose another installation.' '此 keg 所属的 Homebrew（%s）不可用；拒绝选择其他安装。' "$SELF"
+    fi
+    if [ -n "${BREW_CURL_ARIA2_WRAPPER_PREFIX:-}" ]; then
+      die 'The Homebrew configured for this shell wrapper (%s) is not usable.' '此 shell 包装器配置的 Homebrew（%s）不可用。' "$BREW_CURL_ARIA2_WRAPPER_PREFIX"
     fi
     # The environment named a prefix this script cannot use. Guessing a default
     # now could configure a Homebrew the user did not mean, so stop.
@@ -128,25 +163,29 @@ require_prefix() {
     die 'Cannot determine the Homebrew prefix; set HOMEBREW_PREFIX.' '无法确定 Homebrew 前缀；请设置 HOMEBREW_PREFIX。'
   SHIM="$(stable_shim)"
   [ -x "$SHIM" ] || SHIM=""
+  if is_keg && ! [ "$PREFIX/opt/brew-curl-aria2/.." -ef "${SELF%/*/bin/brew-curl-aria2}" ]; then
+    SHIM=""
+  fi
   # Child tools must see the selected prefix, not a conflicting inherited one.
   export HOMEBREW_PREFIX="$PREFIX"
   return 0
 }
 
-env_file() {
-  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-    printf '%s/homebrew/brew.env\n' "$XDG_CONFIG_HOME"
+config_dir() {
+  local config_home="${XDG_CONFIG_HOME:-${HOMEBREW_XDG_CONFIG_HOME:-}}"
+  if [ -n "$config_home" ]; then
+    printf '%s/homebrew\n' "$config_home"
   else
-    printf '%s/.homebrew/brew.env\n' "$HOME"
+    printf '%s/.homebrew\n' "$HOME"
   fi
 }
 
+env_file() {
+  printf '%s/brew.env\n' "$(config_dir)"
+}
+
 state_file() {
-  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-    printf '%s/homebrew/brew-curl-aria2.json\n' "$XDG_CONFIG_HOME"
-  else
-    printf '%s/.homebrew/brew-curl-aria2.json\n' "$HOME"
-  fi
+  printf '%s/brew-curl-aria2.json\n' "$(config_dir)"
 }
 
 compat_mode() {
@@ -171,6 +210,7 @@ current_backend() {
 compat() {
   local helper ruby_bin candidate
   require_prefix || return $?
+  [ -n "$SHIM" ] || die 'curl-aria2 shim not found. Run brew install brew-curl-aria2.' '找不到 curl-aria2 shim，请先 brew install brew-curl-aria2'
   helper="$(dirname "$SHIM")/homebrew-compat.rb"
   ruby_bin="${HOMEBREW_RUBY_PATH:-$(command -v ruby 2>/dev/null || true)}"
   if [ -z "$ruby_bin" ] || [ ! -x "$ruby_bin" ]; then
@@ -209,7 +249,7 @@ cmd_enable() {
   else
     message '\nOpen a new terminal (or source your shell rc) to load the brew wrapper.\n' '\n请打开新终端（或 source 你的 shell rc）以加载 brew 包装器。\n'
   fi
-  message 'Verify with: %s test\n' '验证: %s test\n' "$SELF"
+  message 'Verify with: %s test\n' '验证: %s test\n' "${SHIM%/libexec/curl-aria2}/bin/brew-curl-aria2"
 }
 
 cmd_disable() {

@@ -316,6 +316,7 @@ make_homebrew() { # $1: root
   local root="$1"
   mkdir -p "$root/bin" "$root/Library/Homebrew/utils" "$root/cache" \
            "$root/home" "$root/config/homebrew" "$root/opt/curl/bin"
+  # shellcheck disable=SC2016
   printf '#!/bin/bash\ncase "$1" in\n  --prefix|--repository) printf "%%s\\n" "%s" ;;\n  --cache) printf "%%s/cache\\n" "%s" ;;\n  *) exit 1 ;;\nesac\n' \
     "$root" "$root" >"$root/bin/brew"
   chmod +x "$root/bin/brew"
@@ -429,6 +430,34 @@ in_homebrew "$a" env HOMEBREW_PREFIX="$b" PATH="$b/bin:/usr/bin:/bin" \
 grep -q 'refusing to choose another installation' "$a/invalid-owner.out" ||
   fail 'the invalid owning keg should explain the refusal'
 mv "$a/bin/brew.saved" "$a/bin/brew"
+
+# A linked Cellar may have a different physical name and a separate repository.
+root="$fixture/linked-cellar"
+make_homebrew "$root"
+root="$(cd -P "$root" && pwd -P)"
+install_keg "$root" 1.0.0
+mv "$root/Cellar" "$fixture/packages"
+ln -s "$fixture/packages" "$root/Cellar"
+mkdir -p "$root/repo/bin"
+mv "$root/Library" "$root/repo/Library"
+mv "$root/bin/brew" "$root/repo/bin/brew"
+cat >"$root/repo/bin/brew" <<EOF
+#!/bin/bash
+case "\$1" in
+  --prefix) printf '%s\n' "$root" ;;
+  --repository) printf '%s\n' "$root/repo" ;;
+  --cellar) printf '%s\n' "$root/Cellar" ;;
+  *) exit 1 ;;
+esac
+EOF
+ln -s ../repo/bin/brew "$root/bin/brew"
+in_homebrew "$root" env HOMEBREW_PREFIX="$b" HOMEBREW_REPOSITORY="$b" \
+  "$root/bin/brew-curl-aria2" enable >"$root/enable.out" 2>&1 ||
+  { sed 's/^/    /' "$root/enable.out"; fail 'linked Cellar with a separate repository did not enable'; }
+grep -Fqx "HOMEBREW_CURL_PATH=$root/opt/brew-curl-aria2/libexec/curl-aria2" "$root/config/homebrew/brew.env" ||
+  fail 'linked Cellar lost the stable opt path'
+[ "$(markers "$root/repo/Library/Homebrew/utils/curl.sh")" = 1 ] || fail 'separate repository was not patched'
+[ "$(markers "$b/Library/Homebrew/utils/curl.sh")" = 0 ] || fail 'inherited repository redirected the patch'
 
 # 4. Failed resolution on enable: no brew.env, no state, no rc file.
 root="$fixture/noprefix"
