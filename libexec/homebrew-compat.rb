@@ -35,8 +35,9 @@ class HomebrewCompat
     @state_path = File.join(@config, "brew-curl-aria2.json")
     @env_path = File.join(@config, "brew.env")
     @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
-    @brew = @state["brew"] || File.join(@prefix, "bin/brew")
-    @repo = @state["repository"]
+    # Never let persisted metadata select the executable or repository.
+    @brew = File.join(@prefix, "bin/brew")
+    @repo = nil
   end
 
   def capture(*args)
@@ -60,52 +61,28 @@ class HomebrewCompat
     false
   end
 
-  # The state file is per user, not per prefix, so it can describe a different
-  # Homebrew than the one this invocation resolved. A recorded install counts as
-  # ours when its brew reports this prefix - a keg's bin/brew is not
-  # <prefix>/bin/brew, so the path alone cannot decide - or when its repository
-  # lies inside it.
-  def state_instance
+  # A shared state file must agree with BOTH identities. In particular a
+  # correct brew path cannot legitimize a foreign recorded repository.
+  def instance_owned?
+    return true if @state.empty?
+
     brew = @state["brew"]
     repo = @state["repository"]
-    return nil if brew.nil? && repo.nil?
+    return false unless brew.is_a?(String) && repo.is_a?(String)
 
-    { "brew" => brew, "repository" => repo,
-      "prefix" => brew ? File.dirname(File.dirname(brew)) : repo }
-  end
-
-  def instance_owned?
-    instance = state_instance
-    return true if instance.nil?
-
-    brew = instance["brew"]
-    if brew && File.executable?(brew)
-      reported = begin
-        capture(brew, "--prefix")
-      rescue StandardError
-        nil
-      end
-      return File.realpath(reported) == resolved_prefix if reported && File.directory?(reported)
-    end
-    repo = instance["repository"]
-    return false unless repo && File.directory?(repo)
-
-    real = File.realpath(repo)
-    real == resolved_prefix || real.start_with?(resolved_prefix + File::SEPARATOR)
+    File.realpath(brew) == File.realpath(@brew) &&
+      File.realpath(repo) == repository
   rescue StandardError
     false
   end
 
-  # Called before anything that writes brew.env, curl.sh or a shell rc file.
-  # Silently retargeting those at the other installation is worse than failing.
   def validate_instance!
     return if instance_owned?
 
-    instance = state_instance
-    raise "the state file #{@state_path} describes Homebrew at #{instance['prefix']}, but this " \
-          "command resolved #{resolved_prefix}; refusing to change that installation. Run " \
-          "HOMEBREW_PREFIX=#{instance['prefix']} #{@control} disable, or remove #{@state_path} " \
-          "if that Homebrew is gone."
+    raise "the state file #{@state_path} records brew #{@state['brew'].inspect} and repository " \
+          "#{@state['repository'].inspect}, but this command resolved #{resolved_prefix}; " \
+          "refusing to change that installation. Run the recorded installation's own " \
+          "brew-curl-aria2 disable, or inspect and remove stale state only if it is gone."
   end
 
   # HOMEBREW_CURL_PATH is ours when it names this plugin's shim, a shim recorded
@@ -128,17 +105,57 @@ class HomebrewCompat
     @repo = File.realpath(@repo)
   end
 
-  def locked
-    base = ENV["XDG_CACHE_HOME"] || File.join(Dir.home, "Library/Caches")
-    dir = File.join(base, "brew-curl-aria2")
-    FileUtils.mkdir_p(dir, :mode => 0700)
-    path = File.join(dir, Digest::SHA256.hexdigest(repository) + ".lock")
-    raise "unsafe lock path" if File.symlink?(path)
-    File.open(path, File::RDWR | File::CREAT, 0600) do |lock|
+  def with_lock(path)
+    raise "unsafe lock path: #{path}" if File.symlink?(path)
+    File.open(path, File::RDWR | File::CREAT | File::NOFOLLOW, 0600) do |lock|
       lock.flock(File::LOCK_EX)
-      # Reload state after waiting: disable may have happened in another terminal.
-      @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
       yield
+    end
+  end
+
+  def locked
+    # The state and brew.env are shared between prefixes. Take their lock
+    # before the repository lock, then reload and validate under both locks.
+    FileUtils.mkdir_p(@config, :mode => 0700)
+    with_lock(File.join(@config, "brew-curl-aria2.lock")) do
+      @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
+      @repo = nil
+      validate_instance!
+      base = ENV["XDG_CACHE_HOME"] || File.join(Dir.home, "Library/Caches")
+      dir = File.join(base, "brew-curl-aria2")
+      FileUtils.mkdir_p(dir, :mode => 0700)
+      path = File.join(dir, Digest::SHA256.hexdigest(repository) + ".lock")
+      with_lock(path) do
+        @state = File.file?(@state_path) ? JSON.parse(File.read(@state_path)) : {}
+        @repo = nil
+        validate_instance!
+        yield
+      end
+    end
+  end
+
+  # Record writes during enable, then undo only our own changes if a later
+  # step fails. Keep unrelated concurrent edits instead of overwriting them.
+  def enable_transaction
+    @journal = []
+    begin
+      yield
+    rescue StandardError
+      journal, @journal = @journal, nil
+      journal.reverse_each do |path, before, mode, after|
+        begin
+          unless !File.symlink?(path) && File.file?(path) && File.binread(path) == after
+            warn "brew-curl-aria2: rollback skipped externally changed file #{path}"
+            next
+          end
+          before.nil? ? File.unlink(path) : atomic_write(path, before, mode)
+        rescue StandardError => e
+          warn "brew-curl-aria2: rollback failed for #{path}: #{e.message}"
+        end
+      end
+      raise
+    ensure
+      @journal = nil
     end
   end
 
@@ -146,10 +163,13 @@ class HomebrewCompat
     raise "refusing symlink: #{path}" if File.symlink?(path)
     FileUtils.mkdir_p(File.dirname(path), :mode => 0700)
     permissions = mode || (File.exist?(path) ? File.stat(path).mode & 0777 : 0600)
+    before = File.binread(path) if @journal && File.exist?(path)
+    before_mode = File.stat(path).mode & 0777 if @journal && File.exist?(path)
     Tempfile.create([".aria2-", ".tmp"], File.dirname(path)) do |tmp|
       tmp.write(text); tmp.flush; tmp.fsync; tmp.chmod(permissions)
       yield tmp.path if block_given?
       File.rename(tmp.path, path)
+      @journal << [path, before, before_mode, text.b] if @journal
     end
   end
 
@@ -252,14 +272,22 @@ class HomebrewCompat
     path
   end
 
-  def configure_marker
-    text = File.file?(@env_path) ? File.read(@env_path) : ""
-    text = text.lines.reject { |line| line.start_with?("HOMEBREW_BREW_CURL_ARIA2_SHIM=") }.join
+  def download_config
+    raise "refusing symlink: #{@env_path}" if File.symlink?(@env_path)
     raise "shim path cannot contain a newline" if @shim.include?("\n")
 
+    original = File.file?(@env_path) ? File.read(@env_path) : ""
+    original.lines.each do |line|
+      next unless line.start_with?("HOMEBREW_CURL_PATH=")
+      unless owned_download_path?(line.chomp.split("=", 2)[1])
+        raise "#{@env_path} already sets HOMEBREW_CURL_PATH to another downloader. Review that setting before enabling."
+      end
+    end
+    text = original.lines.reject do |line|
+      line.start_with?("HOMEBREW_CURL_PATH=", "HOMEBREW_BREW_CURL_ARIA2_SHIM=")
+    end.join
     text += "\n" unless text.empty? || text.end_with?("\n")
-    text += "HOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n"
-    atomic_write(@env_path, text)
+    text + "HOMEBREW_CURL_PATH=#{@shim}\nHOMEBREW_BREW_CURL_ARIA2_SHIM=#{@shim}\n"
   end
 
   def clear_download_config
@@ -274,48 +302,49 @@ class HomebrewCompat
   end
 
   def enable
-    validate_instance!
-    repository
     locked do
-      previous_rc = @state.fetch("rc_files", [])
-      # Decide the layout before touching state: a Homebrew this plugin cannot
-      # support must not be reported as enabled, and must not leave state,
-      # brew.env or shell rc changes behind.
-      mode = if File.file?(patch_path)
-        begin
-          patch
-        rescue StandardError => e
-          raise "Homebrew compatibility was not enabled: #{e.message}; no settings were changed."
-        end
-        "patched"
-      elsif legacy_layout?
-        "legacy-env"
-      else
-        raise "Homebrew compatibility was not enabled: #{patch_path} does not exist " \
-              "and this Homebrew does not select HOMEBREW_CURL_PATH directly " \
-              "(Homebrew < 6.0.14 or a non-standard layout); no settings were changed."
-      end
-
-      @state = { "enabled" => true, "mode" => mode, "brew" => @brew, "repository" => repository,
-                 "shim" => @shim, "control" => @control, "rc_files" => [] }
-      atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
-      configure_marker
-      if mode == "patched"
-        @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
-      else
-        # Environment-only mode needs no wrapper. Remove one left behind by an
-        # earlier release on the same machine.
-        (previous_rc + rc_files).uniq.each do |path|
-          next unless File.file?(path) && File.read(path).include?(BEGIN_RC)
-
+      enable_transaction do
+        config = download_config
+        previous_rc = @state.fetch("rc_files", [])
+        # Decide the layout before touching state: a Homebrew this plugin cannot
+        # support must not be reported as enabled, and must not leave state,
+        # brew.env or shell rc changes behind.
+        mode = if File.file?(patch_path)
           begin
-            edit_rc(path, false)
+            patch
           rescue StandardError => e
-            warn "brew-curl-aria2: could not clean the shell wrapper from #{path}: #{e.message}"
+            raise "Homebrew compatibility was not enabled: #{e.message}; no settings were changed."
+          end
+          "patched"
+        elsif legacy_layout?
+          "legacy-env"
+        else
+          raise "Homebrew compatibility was not enabled: #{patch_path} does not exist " \
+                "and this Homebrew does not select HOMEBREW_CURL_PATH directly " \
+                "(Homebrew < 6.0.14 or a non-standard layout); no settings were changed."
+        end
+
+        @state = { "enabled" => true, "mode" => mode, "brew" => @brew, "repository" => repository,
+                   "shim" => @shim, "control" => @control, "rc_files" => [] }
+        atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
+        atomic_write(@env_path, config)
+        if mode == "patched"
+          @state["rc_files"] = rc_files.map { |p| edit_rc(p, true) }
+        else
+          # Environment-only mode needs no wrapper. Remove one left behind by an
+          # earlier release on the same machine.
+          (previous_rc + rc_files).uniq.each do |path|
+            next unless File.file?(path) && File.read(path).include?(BEGIN_RC)
+
+            begin
+              edit_rc(path, false)
+            rescue StandardError => e
+              warn "brew-curl-aria2: could not clean the shell wrapper from #{path}: #{e.message}"
+            end
           end
         end
+        atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
       end
-      atomic_write(@state_path, JSON.pretty_generate(@state) + "\n")
     end
     if @state["mode"] == "legacy-env"
       puts "Homebrew compatibility enabled (environment only; #{patch_path} is not used by this Homebrew)."
@@ -325,7 +354,6 @@ class HomebrewCompat
   end
 
   def disable
-    validate_instance!
     locked do
       clear_download_config
       next if @state.empty?
@@ -460,6 +488,10 @@ class HomebrewCompat
   end
 
   def wrap(args)
+    locked { wrap_locked(args) }
+  end
+
+  def wrap_locked(args)
     return run_child({}, @brew, *args) unless enabled?
     # Environment-only mode reads the shim directly, so there is no patch to
     # remove, no auto-update to coordinate and nothing to repair afterwards.
@@ -473,35 +505,32 @@ class HomebrewCompat
       warn "brew-curl-aria2: leading global options bypass automatic repair; use brew COMMAND --options."
       return run_child({}, @brew, *args)
     end
-    locked do
-      return run_child({}, @brew, *args) unless enabled?
-      if %w[update up update-reset].include?(command)
-        return update({}, args)
-      end
-      begin
-        env = runtime_env
-        fields = decision(env, args)
-      rescue StandardError => e
-        warn "brew-curl-aria2: cannot coordinate this Homebrew version (#{e.message}); keeping native command behaviour."
-        return update({}, args)
-      end
-      if fields[1] == "1"
-        update_env = env.merge("HOMEBREW_AUTO_UPDATING" => "1", "HOMEBREW_AUTO_UPDATE_CHECKED" => "1")
-        %w[HOMEBREW_AUTO_UPDATE_TAP HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED HOMEBREW_AUTO_UPDATE_CORE_TAP HOMEBREW_AUTO_UPDATE_CASK_TAP].each_with_index do |key, i|
-          update_env[key] = fields[i + 2].empty? ? nil : fields[i + 2]
-        end
-        rc = update(update_env, ["update", "--auto-update"])
-        return rc if rc >= 128
-        warn "brew-curl-aria2: automatic update failed (#{rc}); continuing with available Homebrew data." unless rc == 0
-      else
-        repair if instance_owned?
-      end
-      # Only pass the handoff flag, not the pre-update snapshot of internal paths.
-      run_child({ "HOMEBREW_AUTO_UPDATE_CHECKED" => fields[0].empty? ? nil : fields[0] }, @brew, *args)
-    rescue PatchConflict => e
-      warn "brew-curl-aria2: #{e.message}; running the original Homebrew command."
-      run_child({}, @brew, *args)
+    if %w[update up update-reset].include?(command)
+      return update({}, args)
     end
+    begin
+      env = runtime_env
+      fields = decision(env, args)
+    rescue StandardError => e
+      warn "brew-curl-aria2: cannot coordinate this Homebrew version (#{e.message}); keeping native command behaviour."
+      return update({}, args)
+    end
+    if fields[1] == "1"
+      update_env = env.merge("HOMEBREW_AUTO_UPDATING" => "1", "HOMEBREW_AUTO_UPDATE_CHECKED" => "1")
+      %w[HOMEBREW_AUTO_UPDATE_TAP HOMEBREW_AUTO_UPDATE_SKIP_OUTDATED HOMEBREW_AUTO_UPDATE_CORE_TAP HOMEBREW_AUTO_UPDATE_CASK_TAP].each_with_index do |key, i|
+        update_env[key] = fields[i + 2].empty? ? nil : fields[i + 2]
+      end
+      rc = update(update_env, ["update", "--auto-update"])
+      return rc if rc >= 128
+      warn "brew-curl-aria2: automatic update failed (#{rc}); continuing with available Homebrew data." unless rc == 0
+    else
+      repair if instance_owned?
+    end
+    # Only pass the handoff flag, not the pre-update snapshot of internal paths.
+    run_child({ "HOMEBREW_AUTO_UPDATE_CHECKED" => fields[0].empty? ? nil : fields[0] }, @brew, *args)
+  rescue PatchConflict => e
+    warn "brew-curl-aria2: #{e.message}; running the original Homebrew command."
+    run_child({}, @brew, *args)
   end
 
   def mode_description
@@ -516,10 +545,7 @@ class HomebrewCompat
 
   def status
     puts "  Enable intent   : #{@state['enabled'] == true ? 'enabled' : 'disabled'}"
-    unless instance_owned?
-      warn "brew-curl-aria2: the state file describes Homebrew at #{state_instance['prefix']}, " \
-           "not #{resolved_prefix}; showing the recorded installation, not this one."
-    end
+    validate_instance!
     puts "  Shell wrapper   : #{ENV['BREW_CURL_ARIA2_WRAPPER_LOADED'] == '1' ? 'loaded' : 'not observed in this shell'}"
     puts "  Mode            : #{mode_description}"
     path = patch_path
@@ -583,7 +609,6 @@ class HomebrewCompat
     when "status" then status
     when "wrap" then return wrap(args)
     when "test"
-      validate_instance!
       locked { test(args.fetch(0)) }
     else raise "unknown compatibility command"
     end
