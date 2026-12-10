@@ -16,7 +16,7 @@ brew-curl-aria2 test
 brew-curl-aria2 status
 ```
 
-The formula installs aria2 as a dependency. Installation alone does not change Homebrew's download behavior; `enable` writes the wrapper path to Homebrew's user environment file. The location is `$XDG_CONFIG_HOME/homebrew/brew.env` when `XDG_CONFIG_HOME` is set, or `~/.homebrew/brew.env` otherwise.
+The formula installs aria2 as a dependency. Installation alone does not change Homebrew's download behavior; `enable` writes the wrapper path to Homebrew's user environment file. The location is `$XDG_CONFIG_HOME/homebrew/brew.env` when `XDG_CONFIG_HOME` is set, then `$HOMEBREW_XDG_CONFIG_HOME/homebrew/brew.env` if set, and otherwise `~/.homebrew/brew.env`.
 
 Open a new terminal after enabling (or reload your shell startup file), then use normal Homebrew commands such as `brew upgrade --cask <name>`. Already cached files do not need another download.
 
@@ -57,7 +57,7 @@ HOMEBREW_BREW_CURL_ARIA2_CHUNK=1M
 ```
 
 Homebrew downloads run aria2c with its configuration file disabled, and netrc support disabled too: `~/.netrc` is never consulted, because curl reads it only when asked with `-n`. Credentials must come from the request curl builds.
-Homebrew downloads run aria2c with its configuration file disabled. Proxy and TLS settings in `$XDG_CONFIG_HOME/aria2/aria2.conf` or `~/.aria2/aria2.conf` do not apply. To use a proxy for Homebrew, export these lowercase variables in the shell that launches Brew or set them in Homebrew's user environment file (`$XDG_CONFIG_HOME/homebrew/brew.env`, or `~/.homebrew/brew.env` when `XDG_CONFIG_HOME` is unset).
+Homebrew downloads run aria2c with its configuration file disabled. Proxy and TLS settings in `$XDG_CONFIG_HOME/aria2/aria2.conf` or `~/.aria2/aria2.conf` do not apply. To use a proxy for Homebrew, export these lowercase variables in the shell that launches Brew or set them in Homebrew's user environment file (see the configuration paths above).
 
 ```sh
 http_proxy=http://proxy.example:8080
@@ -67,6 +67,8 @@ no_proxy=localhost,127.0.0.1,.internal
 ```
 
 For troubleshooting, set `HOMEBREW_BREW_CURL_ARIA2_DEBUG=1` to log routing decisions to stderr, or `HOMEBREW_BREW_CURL_ARIA2_LOG=/path/to/log` to append them to a file. `HOMEBREW_BREW_CURL_ARIA2_PROGRESS=1` forces aria2c's console readout on; `0` turns it off. Carriage-return readouts are relayed as newline-terminated records so Homebrew displays them during the transfer; progress-bar requests redraw one row. By default, download status (size, percentage, connections, speed, and ETA) is shown even through Homebrew's capture pipes, unless curl requests `--silent` or `--no-progress-meter`. Direct invocation of the wrapper also accepts the same names without the `HOMEBREW_` prefix.
+
+Run `brew-curl-aria2 prefix` to see which Homebrew the CLI selected. An installed CLI uses the Homebrew whose Cellar owns its keg and stops if that installation is unavailable. A source checkout tries a validated `HOMEBREW_PREFIX`, then `brew` on `PATH`, then the platform defaults. It stops if the defaults are ambiguous. Installed copies record paths through `<prefix>/opt/brew-curl-aria2` so the shim and shell wrapper survive cleanup of old kegs. If the saved configuration belongs to a different installation, management commands stop and the loaded shell wrapper passes the command through to its configured Homebrew.
 
 `brew-curl-aria2 enable` refuses to replace an existing, different `HOMEBREW_CURL_PATH`. `disable` removes only this project's setting. If `HOMEBREW_FORCE_BREWED_CURL` is set, Homebrew gives the brewed curl precedence.
 

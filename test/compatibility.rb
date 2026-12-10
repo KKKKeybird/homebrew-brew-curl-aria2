@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 require "minitest/autorun"
 require "tmpdir"
+require "timeout"
 require "fileutils"
 require "open3"
 require "json"
@@ -49,7 +50,7 @@ class CompatibilityTest < Minitest::Test
       curl_sh = "#{prefix}/Library/Homebrew/utils/curl.sh"
       patched = File.file?(curl_sh) && File.read(curl_sh).include?("BEGIN brew-curl-aria2 selection")
       case ARGV.first
-      when "--repository" then puts prefix
+      when "--repository", "--prefix" then puts prefix
       when "ruby"
         if ARGV.last.include?("JSON.generate")
           env["HOMEBREW_AUTO_UPDATE_CHECKED"] = "1" unless ENV["HOMEBREW_NO_AUTO_UPDATE"]
@@ -194,6 +195,204 @@ class CompatibilityTest < Minitest::Test
     assert_equal 0, rc, out + err
     assert events.any? { |e| e["args"].first == "update" }, "brew update must still run"
     refute_includes err, "No such file"
+  end
+
+  def foreign_installation
+    root = File.join(@tmp, "other brew")
+    utils = File.join(root, "Library/Homebrew/utils")
+    FileUtils.mkdir_p([utils, File.join(root, "bin")])
+    FileUtils.cp(@curl, File.join(utils, "curl.sh"))
+    brew = File.join(root, "bin/brew")
+    File.write(brew, <<~RUBY)
+      #!/usr/bin/env ruby
+      root = #{root.inspect}
+      case ARGV.first
+      when "--prefix", "--repository" then puts root
+      else
+        File.open(File.join(root, "events"), "a") { |f| f.puts ARGV.inspect }
+      end
+    RUBY
+    File.chmod(0755, brew)
+    [root, brew, File.join(utils, "curl.sh")]
+  end
+
+  def config_snapshot(*paths)
+    paths.to_h { |path| [path, File.file?(path) ? [File.binread(path), File.stat(path).mode & 0777] : nil] }
+  end
+
+  def test_all_mutating_lifecycle_commands_reject_foreign_and_mixed_state
+    enable
+    other, other_brew, other_curl = foreign_installation
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    env_path = File.join(@config, "brew.env")
+    state = JSON.parse(File.read(state_path))
+    paths = [state_path, env_path, @curl, other_curl, File.join(@home, ".zshrc"),
+             File.join(@home, ".bashrc"), File.join(@home, ".bash_profile")]
+    [
+      state.merge("brew" => other_brew, "repository" => other),
+      state.merge("brew" => @brew, "repository" => other),
+      state.merge("brew" => other_brew, "repository" => @prefix),
+      state.merge("brew" => other_brew, "repository" => other, "enabled" => false),
+    ].each do |foreign|
+      File.write(state_path, JSON.pretty_generate(foreign) + "\n")
+      before = config_snapshot(*paths)
+      [%w[enable], %w[disable], %w[repair-homebrew], %w[wrap install wget],
+       %w[wrap update], %w[wrap --version], %w[wrap upgrade wget]].each do |args|
+        out, err, rc = ctl(*args)
+        refute_equal 0, rc, "#{args.inspect}: #{out}#{err}"
+        assert_includes err, "refusing to change that installation"
+        assert_equal before, config_snapshot(*paths), args.inspect
+      end
+      assert_empty events
+      refute File.exist?(File.join(other, "events"))
+    end
+  end
+
+  def test_foreign_state_cannot_redirect_a_loaded_wrapper_or_block_native_brew
+    enable
+    other, other_brew, other_curl = foreign_installation
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    state = JSON.parse(File.read(state_path))
+    File.write(state_path, JSON.generate(state.merge("brew" => other_brew, "repository" => other)))
+    before = config_snapshot(state_path, @curl, other_curl)
+    shell_rc = File.join(@home, ".bashrc")
+    _, err, status = Open3.capture3(@env.merge("HOMEBREW_PREFIX" => other), "/bin/bash", "-c",
+                                   'source "$1"; brew install wget', "shell", shell_rc, :unsetenv_others => true)
+    assert status.success?, err
+    assert_equal ["install", "wget"], events.last["args"]
+    refute File.exist?(File.join(other, "events"))
+    assert_equal before, config_snapshot(*before.keys)
+  end
+
+  def test_foreign_shell_wrapper_survives_other_config_homes
+    enable
+    other, _, _ = foreign_installation
+    config = File.join(@tmp, "second config/homebrew")
+    FileUtils.mkdir_p(config)
+    download = File.join(config, "brew.env")
+    File.write(download, "KEEP=1\n")
+    FileUtils.cp(File.join(@prefix, "bin/aria2c"), File.join(other, "bin/aria2c"))
+    rc = File.join(@home, ".bashrc")
+    before = config_snapshot(rc, download)
+    _, err, rc_status = ctl("enable", "XDG_CONFIG_HOME" => File.dirname(config),
+                           "HOMEBREW_PREFIX" => other, "PATH" => "#{other}/bin:/usr/bin:/bin")
+    refute_equal 0, rc_status
+    assert_includes err, "belongs to another Homebrew"
+    assert_equal before, config_snapshot(*before.keys)
+  end
+
+  def test_state_cannot_claim_a_third_party_downloader_or_unrelated_shell_file
+    enable
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    env_path = File.join(@config, "brew.env")
+    unrelated = File.join(@tmp, "unrelated shell file")
+    FileUtils.cp(File.join(@home, ".bashrc"), unrelated)
+    state = JSON.parse(File.read(state_path)).merge("shim" => "/another/downloader", "rc_files" => [unrelated])
+    File.write(state_path, JSON.generate(state))
+    File.open(env_path, "a") { |file| file.puts "HOMEBREW_CURL_PATH=/another/downloader" }
+    before = File.binread(unrelated)
+    assert_equal 0, ctl("disable")[2]
+    assert_includes File.read(env_path), "HOMEBREW_CURL_PATH=/another/downloader"
+    assert_equal before, File.binread(unrelated)
+  end
+
+  def test_enable_preserves_read_only_config_and_binary_shell_content
+    env_path = File.join(@config, "brew.env")
+    File.chmod(0444, env_path)
+    original = config_snapshot(env_path, @curl)
+    _, err, status = ctl("enable")
+    refute_equal 0, status
+    assert_includes err, "is not writable"
+    assert_equal original, config_snapshot(*original.keys)
+
+    File.chmod(0600, env_path)
+    zdir = File.join(@home, "配置")
+    FileUtils.mkdir_p(zdir)
+    rc = File.join(zdir, ".zshrc")
+    initial = "# \xff original\n".b
+    File.binwrite(rc, initial)
+    out, err, status = ctl("enable", "ZDOTDIR" => zdir)
+    assert_equal 0, status, out + err
+    assert_equal 0, ctl("disable", "ZDOTDIR" => zdir)[2]
+    assert_equal initial, File.binread(rc)
+  end
+
+  def test_enable_rolls_back_migration_when_a_later_rc_write_fails
+    enable
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    env_path = File.join(@config, "brew.env")
+    stale = File.join(@prefix, "Cellar/brew-curl-aria2/0.1/libexec/curl-aria2")
+    state = JSON.parse(File.read(state_path))
+    state["shim"] = stale
+    File.write(state_path, JSON.pretty_generate(state) + "\n")
+    File.write(env_path, "OTHER_SETTING=keep\nHOMEBREW_CURL_PATH=#{stale}\nHOMEBREW_BREW_CURL_ARIA2_SHIM=#{stale}\n")
+    File.chmod(0640, env_path)
+    # Make the first patch and rc writes succeed, then fail on the second rc.
+    loader = File.read(File.join(ROOT, "libexec/curl-loader.sh"))
+    File.write(@curl, File.read(@curl).sub(loader, ""))
+    bad_rc = File.join(@home, ".bashrc")
+    File.write(bad_rc, HomebrewCompat::BEGIN_RC + "# missing end marker\n")
+    paths = [state_path, env_path, @curl, bad_rc, File.join(@home, ".zshrc"),
+             File.join(@home, ".bash_profile")]
+    before = config_snapshot(*paths)
+    out, err, rc = ctl("enable")
+    refute_equal 0, rc, out + err
+    assert_includes err, "invalid managed block"
+    assert_equal before, config_snapshot(*paths)
+  end
+
+  def test_enable_failure_does_not_create_config_or_state_files
+    env_path = File.join(@config, "brew.env")
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    File.unlink(env_path)
+    File.write(File.join(@home, ".bashrc"), HomebrewCompat::BEGIN_RC)
+    before = config_snapshot(env_path, state_path, @curl, File.join(@home, ".zshrc"),
+                             File.join(@home, ".bashrc"), File.join(@home, ".bash_profile"))
+    out, err, rc = ctl("enable")
+    refute_equal 0, rc, out + err
+    assert_includes err, "invalid managed block"
+    assert_equal before, config_snapshot(*before.keys)
+  end
+
+  def test_state_is_reloaded_under_shared_lock_before_any_write
+    enable
+    other, other_brew, other_curl = foreign_installation
+    state_path = File.join(@config, "brew-curl-aria2.json")
+    env_path = File.join(@config, "brew.env")
+    state = JSON.parse(File.read(state_path))
+    code = <<~'RUBY'
+      require ARGV.shift
+      compat = HomebrewCompat.new(ARGV.shift, ARGV.shift)
+      STDOUT.sync = true
+      puts "ready"
+      begin
+        exit compat.dispatch("enable", [])
+      rescue StandardError => e
+        warn e.message
+        exit 1
+      end
+    RUBY
+    lock_path = File.join(@config, "brew-curl-aria2.lock")
+    File.open(lock_path, File::RDWR | File::CREAT, 0600) do |lock|
+      lock.flock(File::LOCK_EX)
+      Open3.popen3(@env, RbConfig.ruby, "-e", code,
+                   File.join(ROOT, "libexec/homebrew-compat.rb"), @prefix,
+                   File.join(ROOT, "libexec/curl-aria2"), :unsetenv_others => true) do |stdin, stdout, stderr, wait|
+        stdin.close
+        assert IO.select([stdout], nil, nil, 5), "child did not initialize"
+        assert_equal "ready\n", stdout.gets
+        File.write(state_path, JSON.pretty_generate(state.merge("brew" => other_brew, "repository" => other)) + "\n")
+        before = config_snapshot(state_path, env_path, @curl, other_curl, File.join(@home, ".zshrc"))
+        lock.flock(File::LOCK_UN)
+        begin
+          refute Timeout.timeout(5) { wait.value }.success?
+        ensure
+          Process.kill("KILL", wait.pid) if wait.alive?
+        end
+        assert_includes stderr.read, "refusing to change that installation"
+        assert_equal before, config_snapshot(*before.keys)
+      end
+    end
   end
 
   def test_status_and_disable_survive_missing_curl_sh
@@ -365,7 +564,14 @@ setup_curl() {
   def test_concurrent_wrapped_commands_are_serial
     enable
     env=@env.merge("HOMEBREW_NO_AUTO_UPDATE"=>"1","TEST_INSTALL_SLEEP"=>"0.3")
-    pids=2.times.map { Process.spawn(env,File.join(ROOT,"bin/brew-curl-aria2"),"wrap","install","wget",:out=>File::NULL,:err=>File::NULL,:unsetenv_others=>true) }
+    second_config = File.join(@tmp, "separate-config/homebrew")
+    FileUtils.mkdir_p(second_config)
+    %w[brew.env brew-curl-aria2.json].each { |name| FileUtils.cp(File.join(@config, name), second_config) }
+    other_env = env.merge("XDG_CONFIG_HOME" => File.dirname(second_config), "XDG_CACHE_HOME" => File.join(@tmp, "separate-cache"))
+    pids = [env, other_env].map do |child_env|
+      Process.spawn(child_env, File.join(ROOT, "bin/brew-curl-aria2"), "wrap", "install", "wget",
+                    :out => File::NULL, :err => File::NULL, :unsetenv_others => true)
+    end
     pids.each { |pid| _,s=Process.wait2(pid); assert s.success? }
     assert_equal %w[start end start end], events.map { |e| e["event"] }
   end
