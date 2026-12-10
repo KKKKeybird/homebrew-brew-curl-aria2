@@ -416,6 +416,19 @@ grep -q 'refusing to change that installation' "$a/enable.out" || fail 'the refu
 grep -q '^HOMEBREW_CURL_PATH=' "$a/config/homebrew/brew.env" 2>/dev/null &&
   fail 'the selected Homebrew must not gain a downloader setting'
 
+# A valid foreign environment must not override the installed entry point.
+[ "$(in_homebrew "$a" env HOMEBREW_PREFIX="$b" "$a/bin/brew-curl-aria2" prefix)" = "$a" ] ||
+  fail 'the owning keg must outrank another valid Homebrew'
+# A recognized keg with an unusable owning brew must fail closed, even when
+# another valid Homebrew is both on PATH and named by HOMEBREW_PREFIX.
+mv "$a/bin/brew" "$a/bin/brew.saved"
+in_homebrew "$a" env HOMEBREW_PREFIX="$b" PATH="$b/bin:/usr/bin:/bin" \
+  "$a/bin/brew-curl-aria2" prefix >"$a/invalid-owner.out" 2>&1 &&
+  fail 'an invalid owning keg must not fall back to another Homebrew'
+grep -q 'refusing to choose another installation' "$a/invalid-owner.out" ||
+  fail 'the invalid owning keg should explain the refusal'
+mv "$a/bin/brew.saved" "$a/bin/brew"
+
 # 4. Failed resolution on enable: no brew.env, no state, no rc file.
 root="$fixture/noprefix"
 make_homebrew "$root"
