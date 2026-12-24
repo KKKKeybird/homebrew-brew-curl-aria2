@@ -183,9 +183,11 @@ r.fetch
 """, env=dict(env, HOMEBREW_CACHE=str(directory), HOMEBREW_FIXTURE_SHA=digest,
               HOMEBREW_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}{GET_ONLY}"))
             requests = [(method, value) for method, path, value in REQUESTS[start:] if path == GET_ONLY]
-            assert ("HEAD", None) in requests and ("GET", None) in requests, requests
+            assert ("HEAD", None) in requests, requests
             if backend == "accelerated":
                 assert ("GET", "bytes=0-0") in requests, requests
+            else:
+                assert ("GET", None) in requests, requests
             files = list((directory / "downloads").glob("*--*"))
             assert len(files) == 1 and files[0].name.endswith("--" + GET_FILENAME), files
             actual = hashlib.sha256(files[0].read_bytes()).hexdigest()
@@ -203,9 +205,11 @@ r.fetch
         if native_headers:
             accelerated = fetch_get_only("accelerated")
             assert accelerated == native, (accelerated, native)
-            fallback_log = (tmp / "backend.log").read_text()
-            assert "backend=curl reason=header-dump-metadata-mismatch" in fallback_log, fallback_log
-            print("PASS: native curl and aria2 shim fallback agree on GET-only filename and bytes", flush=True)
+            get_log = (tmp / "backend.log").read_text()
+            assert any("backend=aria2c" in line and GET_ONLY in line for line in get_log.splitlines()), get_log
+            assert "backend=aria2c ok" in get_log, get_log
+            assert "header-dump-metadata-mismatch" not in get_log, get_log
+            print("PASS: native curl and aria2c agree on GET-only filename and bytes", flush=True)
 
         def shell(*args, environment=None):
             # Exercise the installed loader and user-facing brew function.

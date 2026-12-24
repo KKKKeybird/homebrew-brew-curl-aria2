@@ -316,15 +316,42 @@ private_https_url() {
   esac
 }
 
-# Homebrew parses the last response block of a --dump-header file for
-# content-disposition, content-length and friends. Only a real success response
-# is useful there; whenever this returns false the request belongs to curl,
-# which writes the dump itself.
-header_dump_usable() {
-  local status
-  status="$(awk 'tolower($1) ~ /^http\// { s = $2 } END { print s }' "$1" 2>/dev/null | tr -d '\r')"
-  case "$status" in 2[0-9][0-9]) return 0 ;; esac
-  return 1
+# Keep the HEAD chain and full entity length. If only GET supplies a
+# disposition, copy that exact line from the validated final 206 response.
+# Never expose the probe's one-byte length or Content-Range to Homebrew.
+download_headers() {
+  LC_ALL=C awk '
+    FNR == 1 { file++ }
+    file == 1 { head[FNR] = $0; last = FNR }
+    /^HTTP\// {
+      status[file] = $2
+      disposition[file] = etag[file] = ""
+      invalid[file] = ended[file] = 0
+      next
+    }
+    /^\r?$/ { ended[file] = 1; next }
+    ended[file] || /^[ \t]/ { invalid[file] = 1 }
+    tolower($0) ~ /^content-disposition:/ {
+      if (disposition[file] != "" || $0 ~ /:[ \t]*\r?$/) invalid[file] = 1
+      disposition[file] = substr($0, index($0, ":") + 1)
+      if (file == 2) field = $0
+    }
+    tolower($0) ~ /^etag:/ { etag[file] = substr($0, 6) }
+    END {
+      if (status[1] != 200 || status[2] != 206 || invalid[1] || invalid[2] ||
+          !ended[1] || !ended[2]) exit 1
+      if (etag[1] && etag[2] && etag[1] != etag[2]) exit 1
+      if (disposition[1] != "" && disposition[1] != disposition[2]) exit 1
+      for (i = 1; i < last; i++) print head[i]
+      if (disposition[1] == "" && disposition[2] != "") print field
+      print head[last]
+    }
+  ' "$1" "$2"
+}
+
+clear_probe() {
+  rm -f -- "$1/headers" "$1/range-headers" "$1/body"
+  rmdir -- "$1" 2>/dev/null || true
 }
 
 probe_curl() {
@@ -340,8 +367,8 @@ probe_curl() {
 # times. The one-byte cap rejects a known full-file response before its body.
 # curl is used only for this bounded capability check; aria2 owns the file.
 probe_range_support() {
-  local probe_dir probe_result probe_rc probe_code probe_size probe_range head_disposition
-  local range_disposition range_total redirect redirect_rc h
+  local probe_dir probe_result probe_rc probe_code probe_size probe_range head_url
+  local redirect redirect_rc h
   local probe_url="$url"
   local common_args=(--disable --globoff --silent --max-time 20
     --connect-timeout "${connect_timeout:-10}")
@@ -381,7 +408,7 @@ probe_range_support() {
     probe_rc=$?
     probe_code="${probe_result%%$'\n'*}"
     probe_size="$(awk '/^HTTP\// {s=""} tolower($1)=="content-length:" {s=$2; sub(/\r$/, "", s)} END {print s}' "$probe_dir/headers" 2>/dev/null)"
-    head_disposition="$(awk '/^HTTP\// {value=""} tolower($1)=="content-disposition:" {$1=""; sub(/^[[:space:]]+/, ""); sub(/\r$/, ""); value=$0} END {print value}' "$probe_dir/headers" 2>/dev/null)"
+    head_url="${probe_result#*$'\n'}"
     if [ "$probe_rc" = 0 ] && [ "$probe_code" = 200 ] && [[ "$probe_size" =~ ^[0-9]+$ ]] && [ "$probe_size" != 0 ]; then
       # Separate dump file: this 1-byte request must not overwrite the HEAD
       # response chain that a Homebrew --dump-header download parses.
@@ -389,16 +416,19 @@ probe_range_support() {
       probe_rc=$?
       probe_code="${probe_result%%$'\n'*}"
       probe_range="$(awk '/^HTTP\// {r=""} tolower($1)=="content-range:" {r=$2 " " $3; sub(/\r$/, "", r)} END {print r}' "$probe_dir/range-headers" 2>/dev/null)"
-      range_disposition="$(awk '/^HTTP\// {value=""} tolower($1)=="content-disposition:" {$1=""; sub(/^[[:space:]]+/, ""); sub(/\r$/, ""); value=$0} END {print value}' "$probe_dir/range-headers" 2>/dev/null)"
-      range_total="${probe_range##*/}"
       if [ "$probe_rc" = 0 ] && [ "$probe_code" = 206 ] &&
          [ "$probe_range" = "bytes 0-0/$probe_size" ] &&
          [ -f "$probe_dir/body" ] && [ "$(wc -c <"$probe_dir/body" | tr -d ' ')" = 1 ]; then
         if [ -n "$dump_header_file" ]; then
-          [ "$range_disposition" = "$head_disposition" ] && [ "$range_total" = "$probe_size" ] ||
+          if [ "$head_url" != "${probe_result#*$'\n'}" ] ||
+             ! download_headers "$probe_dir/headers" "$probe_dir/range-headers" >"$probe_dir/body"; then
+            clear_probe "$probe_dir"
             to_curl "header-dump-metadata-mismatch"
-          header_dump_usable "$probe_dir/headers" || to_curl "header-dump-unavailable"
-          cp -- "$probe_dir/headers" "$dump_header_file" || to_curl "header-dump-write-failed"
+          fi
+          if ! cp -- "$probe_dir/body" "$dump_header_file"; then
+            clear_probe "$probe_dir"
+            to_curl "header-dump-write-failed"
+          fi
           log "header-dump filled from the validated range probe"
         fi
         range_ok=1
@@ -410,11 +440,10 @@ probe_range_support() {
         fi
       fi
     fi
+    clear_probe "$probe_dir"
     if [ -n "$dump_header_file" ] && [ "$range_ok" != 1 ]; then
       to_curl "header-dump-unavailable"
     fi
-    rm -f -- "$probe_dir/headers" "$probe_dir/range-headers" "$probe_dir/body"
-    rmdir -- "$probe_dir" 2>/dev/null || true
   elif [ -n "$dump_header_file" ]; then
     to_curl "header-dump-unavailable"
   fi

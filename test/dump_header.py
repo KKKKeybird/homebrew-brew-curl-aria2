@@ -32,16 +32,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # 200 answers HEAD normally; 405 reproduces a server that refuses it.
     head_status = 200
-    head_has_disposition = True
+    head_filename = FILENAME
+    stale_head = False
 
     def log_message(self, format, *args):
         pass
 
-    def _send_headers(self, code, length, start=None, end=None, include_disposition=True):
+    def _send_headers(self, code, length, start=None, end=None, filename=FILENAME):
         self.send_response(code)
         self.send_header("Content-Type", "application/octet-stream")
-        if include_disposition:
-            self.send_header("Content-Disposition", f'attachment; filename="{FILENAME}"')
+        stale = self.command == "HEAD" and type(self).stale_head
+        self.send_header("ETag", '"old"' if stale else '"current"')
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         if start is None:
             self.send_header("Content-Length", str(length))
         else:
@@ -55,7 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self._send_headers(200, len(DATA), include_disposition=type(self).head_has_disposition)
+        self._send_headers(200, len(DATA), filename=type(self).head_filename)
 
     def do_GET(self):
         start, end = 0, len(DATA) - 1
@@ -87,10 +90,11 @@ def last_response(text):
     return int(matches[-1].group(1)), headers
 
 
-def download(head_status, head_has_disposition=True):
+def download(head_status, head_filename=FILENAME, stale_head=False):
     """Run the shim with the argument list Homebrew builds for such a download."""
     Handler.head_status = head_status
-    Handler.head_has_disposition = head_has_disposition
+    Handler.head_filename = head_filename
+    Handler.stale_head = stale_head
     server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -144,10 +148,17 @@ assert status == 200, (status, dumped)
 assert headers.get("content-length") == str(len(DATA)), headers
 assert FILENAME in headers.get("content-disposition", ""), headers
 
-# 3. A successful HEAD is insufficient when it omits metadata that the actual
-#    GET provides. Verify the range response before passing its metadata to
-#    Homebrew, then use curl to preserve the actual GET header dump.
-result, body, dumped = download(head_status=200, head_has_disposition=False)
+# 3. GET-only filenames must not turn a one-byte probe into a one-byte file.
+result, body, dumped = download(head_status=200, head_filename=None)
+assert result.returncode == 0 and body == DATA, result.stderr
+assert "backend=aria2c ok" in result.stderr, result.stderr
+status, headers = last_response(dumped)
+assert status == 200 and "content-range" not in headers, headers
+assert headers["content-length"] == str(len(DATA)), headers
+assert FILENAME in headers["content-disposition"], headers
+
+# 4. Conflicting names still require a real curl GET.
+result, body, dumped = download(head_status=200, head_filename="different.tar.gz")
 assert result.returncode == 0, result.stdout + result.stderr
 log = result.stdout + result.stderr
 assert body == DATA, "curl fallback did not download the file"
@@ -157,5 +168,11 @@ status, headers = last_response(dumped)
 assert status == 200, (status, dumped)
 assert headers.get("content-length") == str(len(DATA)), headers
 assert FILENAME in headers.get("content-disposition", ""), headers
+
+# Same size, different representation. Do not combine its headers.
+result, body, dumped = download(head_status=200, head_filename=None, stale_head=True)
+assert result.returncode == 0 and body == DATA, result.stderr
+assert "backend=curl reason=header-dump-metadata-mismatch" in result.stderr, result.stderr
+assert last_response(dumped)[1]["etag"] == '"current"'
 
 print("PASS: --dump-header downloads stay on aria2c and fall back cleanly")
