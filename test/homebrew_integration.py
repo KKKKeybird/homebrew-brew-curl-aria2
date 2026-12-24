@@ -23,6 +23,8 @@ BASE = Path(subprocess.check_output([BREW, "--repository"], text=True).strip())
 PREFIX = Path(subprocess.check_output([BREW, "--prefix"], text=True).strip())
 PAYLOADS = {}
 REQUESTS = []
+GET_ONLY = "/download-1.0.tar.gz"
+GET_FILENAME = "server-selected-1.0.tar.gz"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -50,6 +52,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(206 if value else 200)
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
+        if body and self.path == GET_ONLY:
+            self.send_header("Content-Disposition", f'attachment; filename="{GET_FILENAME}"')
         if value:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         self.end_headers()
@@ -77,23 +81,28 @@ try:
     with tempfile.TemporaryDirectory(prefix="aria2-real-homebrew-", dir=os.environ.get("BREW_CURL_ARIA2_TEST_TMPDIR", ROOT.parent)) as temporary:
         tmp = Path(temporary)
         upstream, prefix, core_upstream = tmp / "upstream", tmp / "prefix", tmp / "core-upstream"
-        headers = tmp / "download-headers"
-        headers.mkdir()
         run("git", "clone", "--shared", str(BASE), str(upstream))
-        # Exercise the Homebrew argv shape introduced by deferred filenames,
-        # even when the installed Homebrew predates that upstream change.
-        curl_source = upstream / "Library/Homebrew/utils/curl.rb"
-        curl_download_args = 'args = ["--remote-time", "--output", destination.to_s, *args]'
-        assert curl_source.read_text().count(curl_download_args) == 1
-        curl_source.write_text(curl_source.read_text().replace(
-            curl_download_args,
-            f'args = ["--remote-time", "--dump-header", {json.dumps(str(headers / "last-response"))}, '
-            '"--output", destination.to_s, *args]',
-        ))
+        library = upstream / "Library/Homebrew"
+        strategy = library / "download_strategy/curl_download_strategy.rb"
+        native_headers = strategy.exists() and "--dump-header" in strategy.read_text()
+        if not native_headers:
+            # Older Brew has no deferred filenames. Exercise the same shim argv
+            # in the disposable checkout only, without duplicating native flags.
+            curl_source = library / "utils/curl/download.rb"
+            if not curl_source.exists():
+                curl_source = library / "utils/curl.rb"
+            source = curl_source.read_text()
+            args = 'args = ["--remote-time", "--output", destination.to_s, *args]'
+            assert source.count(args) == 1, f"Unknown legacy curl download arguments in {curl_source}"
+            curl_source.write_text(source.replace(
+                args, f'args = ["--remote-time", "--dump-header", {json.dumps(str(tmp / "last-response"))}, '
+                '"--output", destination.to_s, *args]',
+            ))
+            git(upstream, "add", str(curl_source))
         updater = upstream / "Library/Homebrew/utils/auto-update.sh"
         with updater.open("a") as script:
             script.write("\n# Isolated checkout with a different auto-update digest.\n")
-        git(upstream, "add", str(updater), str(curl_source))
+        git(upstream, "add", str(updater))
         git(upstream, "commit", "-m", "Change auto-update digest without changing behavior")
         run("git", "clone", "--shared", str(upstream), str(prefix))
         # Copy installed runtime gems; never let test bootstrap write through a
@@ -157,10 +166,46 @@ end
         pristine = git(prefix, "status", "--porcelain", "--untracked-files=no")
         assert not pristine, pristine
         stash_before = git(prefix, "stash", "list")
+
+        def fetch_get_only(backend):
+            # Cold caches force each backend to resolve the name from GET.
+            data = PAYLOADS[GET_ONLY]
+            digest = hashlib.sha256(data).hexdigest()
+            directory = tmp / backend
+            start = len(REQUESTS)
+            run(str(prefix / "bin/brew"), "ruby", "-e", """
+require "resource"
+r = Resource.new("get-only")
+r.url ENV.fetch("HOMEBREW_FIXTURE_URL")
+r.version "1.0"
+r.sha256 ENV.fetch("HOMEBREW_FIXTURE_SHA")
+r.fetch
+""", env=dict(env, HOMEBREW_CACHE=str(directory), HOMEBREW_FIXTURE_SHA=digest,
+              HOMEBREW_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}{GET_ONLY}"))
+            requests = [(method, value) for method, path, value in REQUESTS[start:] if path == GET_ONLY]
+            assert ("HEAD", None) in requests and ("GET", None) in requests, requests
+            if backend == "accelerated":
+                assert ("GET", "bytes=0-0") in requests, requests
+            files = list((directory / "downloads").glob("*--*"))
+            assert len(files) == 1 and files[0].name.endswith("--" + GET_FILENAME), files
+            actual = hashlib.sha256(files[0].read_bytes()).hexdigest()
+            assert actual == digest
+            return files[0].name, actual
+
+        if native_headers:
+            PAYLOADS[GET_ONLY] = PAYLOADS["/fixture-1.0.tar.gz"]
+            native = fetch_get_only("native")
         run(ctl, "enable", env=env)
         run(ctl, "enable", env=env)
         status = run(ctl, "status", env=env)
         assert "aria2 selected  : yes" in status, status
+
+        if native_headers:
+            accelerated = fetch_get_only("accelerated")
+            assert accelerated == native, (accelerated, native)
+            fallback_log = (tmp / "backend.log").read_text()
+            assert "backend=curl reason=header-dump-metadata-mismatch" in fallback_log, fallback_log
+            print("PASS: native curl and aria2 shim fallback agree on GET-only filename and bytes", flush=True)
 
         def shell(*args, environment=None):
             # Exercise the installed loader and user-facing brew function.
